@@ -1,1 +1,4 @@
 .env
+videos/
+*.mp4
+__pycache__/

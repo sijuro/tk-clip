@@ -1,16 +1,52 @@
-version: "3.8"
-
 services:
   n8n:
     image: n8nio/n8n:latest
-    container_name: n8n_app
     restart: always
+    container_name: n8n_app
     ports:
       - "5678:5678"
     environment:
       - N8N_ENCRYPTION_KEY=${N8N_ENCRYPTION_KEY}
+      - NODES_EXCLUDE=[]
     volumes:
       - n8n_data:/home/node/.n8n
+    depends_on:
+      - download-service
+      - ffmpeg-service
+      - upload-service
+
+  download-service:
+    build: ./download-service
+    restart: always
+    container_name: download_service
+    user: "${UID:-1000}:${GID:-1000}"
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./download-service:/app
+      - ./videos:/data/videos
+
+  ffmpeg-service:
+    build: ./ffmpeg-service
+    restart: always
+    container_name: ffmpeg_service
+    user: "${UID:-1000}:${GID:-1000}"
+    ports:
+      - "8001:8001"
+    volumes:
+      - ./ffmpeg-service:/app
+      - ./videos:/data/videos
+
+  upload-service:
+    build: ./upload-service
+    restart: always
+    container_name: upload_service
+    user: "${UID:-1000}:${GID:-1000}"
+    ports:
+      - "8002:8002"
+    volumes:
+      - ./upload-service:/app
+      - ./videos:/data/videos
 
 volumes:
   n8n_data:

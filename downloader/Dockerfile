@@ -8,6 +8,14 @@ import urllib.request, os; \
 urllib.request.urlretrieve('https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux', '/usr/local/bin/yt-dlp'); \
 os.chmod('/usr/local/bin/yt-dlp', 0o755)"
 
+# Deno: runtime JS que yt-dlp necesita para resolver el "n challenge" de YouTube
+RUN python -c "\
+import urllib.request, zipfile, os; \
+urllib.request.urlretrieve('https://github.com/denoland/deno/releases/latest/download/deno-x86_64-unknown-linux-gnu.zip', '/tmp/deno.zip'); \
+zipfile.ZipFile('/tmp/deno.zip').extract('deno', '/usr/local/bin'); \
+os.chmod('/usr/local/bin/deno', 0o755); \
+os.remove('/tmp/deno.zip')"
+
 # ffmpeg + ffprobe estáticos (sin apt-get)
 RUN python -c "\
 import urllib.request, tarfile, shutil, glob, os; \

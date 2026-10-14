@@ -11,41 +11,61 @@ services:
     volumes:
       - n8n_data:/home/node/.n8n
     depends_on:
-      - download-service
-      - ffmpeg-service
-      - upload-service
+      - downloader
+      - editor
+      - uploader
 
-  download-service:
-    build: ./download-service
+  downloader:
+    build: ./downloader
     restart: always
-    container_name: download_service
+    container_name: downloader
     user: "${UID:-1000}:${GID:-1000}"
     ports:
       - "8000:8000"
     volumes:
-      - ./download-service:/app
+      - ./downloader:/app
       - ./videos:/data/videos
 
-  ffmpeg-service:
-    build: ./ffmpeg-service
+  editor:
+    build: ./editor
     restart: always
-    container_name: ffmpeg_service
+    container_name: editor
     user: "${UID:-1000}:${GID:-1000}"
     ports:
       - "8001:8001"
+    environment:
+      - HF_HOME=/data/hf-cache
+      - HOME=/data/hf-cache
+      - WHISPER_MODEL=${WHISPER_MODEL:-base}
+      - WHISPER_DEVICE=${WHISPER_DEVICE:-auto}
+      - WHISPER_COMPUTE_TYPE=${WHISPER_COMPUTE_TYPE:-auto}
+      - DEEPSEEK_API_KEY=${DEEPSEEK_API_KEY}
+      - DEEPSEEK_MODEL=${DEEPSEEK_MODEL:-deepseek-flash}
+      - DEEPSEEK_BASE_URL=${DEEPSEEK_BASE_URL:-https://api.deepseek.com}
+      - CLIP_MIN_SECONDS=${CLIP_MIN_SECONDS:-30}
+      - CLIP_MAX_SECONDS=${CLIP_MAX_SECONDS:-60}
+      - AUTOCROP_ENCODER=${AUTOCROP_ENCODER:-auto}
     volumes:
-      - ./ffmpeg-service:/app
+      - ./editor:/app
       - ./videos:/data/videos
+      - ./cache:/data/hf-cache
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
 
-  upload-service:
-    build: ./upload-service
+  uploader:
+    build: ./uploader
     restart: always
-    container_name: upload_service
+    container_name: uploader
     user: "${UID:-1000}:${GID:-1000}"
     ports:
       - "8002:8002"
     volumes:
-      - ./upload-service:/app
+      - ./uploader:/app
       - ./videos:/data/videos
 
 volumes:

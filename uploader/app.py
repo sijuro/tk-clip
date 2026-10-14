@@ -2,7 +2,7 @@ from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 import os
 
-app = FastAPI(title="upload-service")
+app = FastAPI(title="uploader")
 
 VIDEO_DIR = "/data/videos"
 

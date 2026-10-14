@@ -1,4 +1,6 @@
 .env
 videos/
+cache/
 *.mp4
 __pycache__/
+cookies.txt

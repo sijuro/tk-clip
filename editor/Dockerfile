@@ -9,6 +9,13 @@ RUN apt-get update && \
         libxcb1 libgl1 libglib2.0-0 && \
     rm -rf /var/lib/apt/lists/*
 
+# Fuente redondeada Quicksand (Bold) para subtítulos y cartel.
+# Se descarga e instala en /usr/share/fonts para que la imagen sea autocontenida.
+# En runtime también está en /app/fonts (bind-mount) y se localiza vía FONTCONFIG_FILE,
+# así que NO hay que reconstruir la imagen si se cambia la fuente.
+RUN mkdir -p /usr/share/fonts/truetype/tkclip && \
+    python -c "import urllib.request; urllib.request.urlretrieve('https://cdn.jsdelivr.net/fontsource/fonts/quicksand@latest/latin-700-normal.ttf', '/usr/share/fonts/truetype/tkclip/Quicksand-Bold.ttf')"
+
 # faster-whisper + librerías NVIDIA (cuBLAS/cuDNN 9) + SDK OpenAI (DeepSeek)
 # + dependencias de Autocrop-vertical (opencv-headless, scenedetect, ultralytics/torch).
 # torch se instala en modo CPU-only: la GTX 1050 (driver CUDA 12.3) no puede usar

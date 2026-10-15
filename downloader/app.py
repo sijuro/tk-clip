@@ -21,9 +21,14 @@ os.makedirs(OUTPUT_DIR, exist_ok=True)
 
 COOKIES_FILE = os.getenv("COOKIES_FILE", "/app/cookies.txt")
 
+CLIP_MIN_SECONDS = float(os.getenv("CLIP_MIN_SECONDS", "30"))
+CLIP_MAX_SECONDS = float(os.getenv("CLIP_MAX_SECONDS", "60"))
+
 
 class VideoRequest(BaseModel):
     url: str
+    clip_min_seconds: float | None = None
+    clip_max_seconds: float | None = None
 
 
 def probe(path: str) -> dict:
@@ -123,10 +128,15 @@ def download_video(req: VideoRequest):
     metadata = probe(file_path)
     logger.info("[%s] Descarga completada: %s (%s bytes) %s", file_id, target_file, size, metadata)
 
+    clip_min_seconds = req.clip_min_seconds if req.clip_min_seconds is not None else CLIP_MIN_SECONDS
+    clip_max_seconds = req.clip_max_seconds if req.clip_max_seconds is not None else CLIP_MAX_SECONDS
+
     return {
         "status": "success",
         "file_id": file_id,
         "filename": target_file,
         "path": file_path,
+        "clip_min_seconds": clip_min_seconds,
+        "clip_max_seconds": clip_max_seconds,
         **metadata,
     }

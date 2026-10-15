@@ -22,6 +22,9 @@ services:
     user: "${UID:-1000}:${GID:-1000}"
     ports:
       - "8000:8000"
+    environment:
+      - CLIP_MIN_SECONDS=${CLIP_MIN_SECONDS:-30}
+      - CLIP_MAX_SECONDS=${CLIP_MAX_SECONDS:-60}
     volumes:
       - ./downloader:/app
       - ./videos:/data/videos

@@ -17,10 +17,9 @@ RUN mkdir -p /usr/share/fonts/truetype/tkclip && \
     python -c "import urllib.request; urllib.request.urlretrieve('https://cdn.jsdelivr.net/fontsource/fonts/quicksand@latest/latin-700-normal.ttf', '/usr/share/fonts/truetype/tkclip/Quicksand-Bold.ttf')"
 
 # Dependencias de Autocrop-vertical (opencv-headless, scenedetect, ultralytics/torch).
-# torch con CUDA (cu121) para que YOLOv8/Autocrop use la GPU.
-# La GTX 1050 es Pascal (sm_61): los wheels cu126/cu128 (torch>=2.6) ya no incluyen
-# kernel para sm_61, así que fijamos cu121 + torch 2.4.1 (último estable que sí lo trae).
-RUN pip install --no-cache-dir torch==2.4.1 torchvision==0.19.1 --index-url https://download.pytorch.org/whl/cu121
+# torch en versión CPU (servidor sin GPU): YOLOv8/Autocrop detecta que no hay CUDA
+# y procesa por CPU. Mucho más ligero que el wheel cu121 (~2 GB) que usábamos con la GTX 1050.
+RUN pip install --no-cache-dir torch==2.4.1 torchvision==0.19.1 --index-url https://download.pytorch.org/whl/cpu
 RUN pip install --no-cache-dir \
     fastapi "uvicorn[standard]" \
     "opencv-python-headless<5" "opencv-python<5" \
@@ -42,6 +41,12 @@ os.chmod('/usr/local/bin/ffprobe', 0o755); \
 shutil.rmtree(d); \
 os.remove('/tmp/ffmpeg.tar.xz')"
 
+# Detector de caras por DNN (OpenCV res10 SSD) para que Autocrop-vertical
+# centre el recorte en la cara de forma robusta (mejor que Haar).
+RUN mkdir -p /opt/face-detector && \
+    python -c "import urllib.request; urllib.request.urlretrieve('https://raw.githubusercontent.com/opencv/opencv/master/samples/dnn/face_detector/deploy.prototxt', '/opt/face-detector/deploy.prototxt')" && \
+    python -c "import urllib.request; urllib.request.urlretrieve('https://github.com/opencv/opencv_3rdparty/raw/dnn_samples_face_detector_20170830/res10_300x300_ssd_iter_140000.caffemodel', '/opt/face-detector/res10_300x300_ssd_iter_140000.caffemodel')"
+
 # Autocrop-vertical embebido en la imagen (clon a un commit fijo)
 ARG AUTOCROP_REV=e02663944597b89b63c7fbfda3ed7166954f5724
 RUN git clone https://github.com/kamilstanuch/Autocrop-vertical.git /opt/autocrop-vertical && \
@@ -51,6 +56,20 @@ RUN git clone https://github.com/kamilstanuch/Autocrop-vertical.git /opt/autocro
 # Parche: si no hay cortes de escena (toma estática), tratar el vídeo como una única escena
 COPY patch_autocrop.py /tmp/patch_autocrop.py
 RUN python /tmp/patch_autocrop.py
+
+# Parche: detección de caras con DNN (res10 SSD) en Autocrop-vertical para
+# centrar el recorte en la cara (con Haar como respaldo).
+COPY patch_face_detection.py /tmp/patch_face_detection.py
+RUN python /tmp/patch_face_detection.py
+
+# Parche: seguimiento de cara frame a frame (recorte adaptativo al movimiento).
+COPY patch_face_tracking.py /tmp/patch_face_tracking.py
+RUN python /tmp/patch_face_tracking.py
+
+# Parche: silenciar el progreso de ffmpeg interno (-nostats) para evitar el deadlock
+# por stderr lleno cuando el procesado es lento.
+COPY patch_ffmpeg_stats.py /tmp/patch_ffmpeg_stats.py
+RUN python /tmp/patch_ffmpeg_stats.py
 
 WORKDIR /app
 

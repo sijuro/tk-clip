@@ -88,6 +88,7 @@ class PlanCutsRequest(BaseModel):
     max_seconds: float | None = None
     clip_min_seconds: float | None = None
     clip_max_seconds: float | None = None
+    clips_per_minute: float | None = Field(default=None, gt=0)
 
 
 # --- Utilidades de ficheros ---
@@ -258,18 +259,27 @@ def _normalize_cuts(cuts, duration, min_seconds, max_seconds):
     return merged
 
 
-def _expected_cut_count(duration: float) -> int:
-    return max(MIN_CUTS, int(duration // CUTS_PER_SECONDS))
+def _resolve_clips_per_minute(clips_per_minute: float | None) -> float:
+    if clips_per_minute is not None:
+        return clips_per_minute
+    # Por defecto, 1 corte cada CUTS_PER_SECONDS segundos -> clips por minuto.
+    return 60.0 / CUTS_PER_SECONDS
 
 
-def validate_cuts(cuts, duration, min_seconds, max_seconds, expected_cuts):
+def _expected_cut_count(duration: float, clips_per_minute: float | None = None) -> int:
+    cpm = _resolve_clips_per_minute(clips_per_minute)
+    return max(MIN_CUTS, int(duration / 60.0 * cpm))
+
+
+def validate_cuts(cuts, duration, min_seconds, max_seconds, expected_cuts, clips_per_minute=None):
     errors = []
     if not cuts:
         return ["No se devolvió ningún corte."]
 
     if len(cuts) != expected_cuts:
+        cpm = _resolve_clips_per_minute(clips_per_minute)
         errors.append(
-            f"Se esperaban {expected_cuts} corte(s) (1 por cada {int(CUTS_PER_SECONDS // 60)} min de vídeo) "
+            f"Se esperaban {expected_cuts} corte(s) ({cpm:g} clips/min de vídeo) "
             f"pero se devolvieron {len(cuts)}."
         )
 
@@ -309,7 +319,8 @@ def _correction_prompt(errors) -> str:
     )
 
 
-def save_cuts(path: str, cuts: list, duration: float, min_seconds: float, max_seconds: float) -> str:
+def save_cuts(path: str, cuts: list, duration: float, min_seconds: float, max_seconds: float,
+              clips_per_minute: float | None = None) -> str:
     key = _transcription_key(path)
     json_path = os.path.join(TRANSCRIPTS_DIR, f"{key}.cuts.json")
     payload = {
@@ -317,6 +328,7 @@ def save_cuts(path: str, cuts: list, duration: float, min_seconds: float, max_se
         "duration": duration,
         "min_seconds": min_seconds,
         "max_seconds": max_seconds,
+        "clips_per_minute": _resolve_clips_per_minute(clips_per_minute),
         "model": DEEPSEEK_MODEL,
         "created_at": datetime.now(timezone.utc).isoformat(),
         "cuts": cuts,
@@ -337,7 +349,8 @@ def _resolve_clip_limits(min_seconds, max_seconds, clip_min_seconds, clip_max_se
     return min_s, max_s
 
 
-def plan_cuts_with_llm(transcription: dict, duration: float, min_seconds: float, max_seconds: float, path: str) -> list:
+def plan_cuts_with_llm(transcription: dict, duration: float, min_seconds: float, max_seconds: float,
+                       path: str, clips_per_minute: float | None = None) -> list:
     if not DEEPSEEK_API_KEY:
         raise HTTPException(status_code=500, detail="DEEPSEEK_API_KEY no configurada.")
 
@@ -348,11 +361,12 @@ def plan_cuts_with_llm(transcription: dict, duration: float, min_seconds: float,
     lines = [f"{s['start']:.2f}-{s['end']:.2f}: {s['text']}" for s in sentences]
     context = "\n".join(lines)
 
-    expected_cuts = _expected_cut_count(duration)
+    expected_cuts = _expected_cut_count(duration, clips_per_minute)
+    cpm = _resolve_clips_per_minute(clips_per_minute)
     logger.info(
-        "Planificando cortes: duración=%.1fs, objetivo=%d corte(s) [%.0f-%.0fs]. "
+        "Planificando cortes: duración=%.1fs, objetivo=%d corte(s) [%.0f-%.0fs] (%.2f clips/min). "
         "Enviando a DeepSeek %d frases (%d caracteres, sin timestamps de palabra).",
-        duration, expected_cuts, min_seconds, max_seconds, len(sentences), len(context),
+        duration, expected_cuts, min_seconds, max_seconds, cpm, len(sentences), len(context),
     )
 
     system = (
@@ -417,10 +431,10 @@ def plan_cuts_with_llm(transcription: dict, duration: float, min_seconds: float,
             continue
 
         cuts = _normalize_cuts(data.get("cuts", []), duration, min_seconds, max_seconds)
-        errors = validate_cuts(cuts, duration, min_seconds, max_seconds, expected_cuts)
+        errors = validate_cuts(cuts, duration, min_seconds, max_seconds, expected_cuts, clips_per_minute)
         if not errors:
             logger.info("Cortes válidos tras %d intento(s): %d cortes.", attempt + 1, len(cuts))
-            save_cuts(path, cuts, duration, min_seconds, max_seconds)
+            save_cuts(path, cuts, duration, min_seconds, max_seconds, clips_per_minute)
             return cuts
 
         last_error = "; ".join(errors)
@@ -463,12 +477,16 @@ def plan_cuts_endpoint(req: PlanCutsRequest):
             detail=f"El vídeo ({duration}s) es más corto que la duración mínima de corte ({min_s}s).",
         )
 
-    logger.info("Solicitud /plan-cuts para %s (duración %.1fs, rango %.0f-%.0fs)", path, duration, min_s, max_s)
-    cuts = plan_cuts_with_llm(transcription, duration, min_s, max_s, path)
+    logger.info(
+        "Solicitud /plan-cuts para %s (duración %.1fs, rango %.0f-%.0fs, %.2f clips/min)",
+        path, duration, min_s, max_s, _resolve_clips_per_minute(req.clips_per_minute),
+    )
+    cuts = plan_cuts_with_llm(transcription, duration, min_s, max_s, path, req.clips_per_minute)
     return {
         "status": "success",
         "path": path,
         "duration": duration,
-        "expected_cuts": _expected_cut_count(duration),
+        "clips_per_minute": _resolve_clips_per_minute(req.clips_per_minute),
+        "expected_cuts": _expected_cut_count(duration, req.clips_per_minute),
         "cuts": cuts,
     }

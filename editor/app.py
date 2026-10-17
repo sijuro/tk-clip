@@ -4,6 +4,7 @@ import os
 import subprocess
 import sys
 import threading
+import time
 import uuid
 
 HF_HOME = os.environ.setdefault("HF_HOME", "/data/hf-cache")
@@ -79,9 +80,9 @@ SUBTITLE_SHADOW = 2
 SUBTITLE_FACE_GAP = float(os.getenv("SUBTITLE_FACE_GAP", "24"))
 SUBTITLE_TOP_MARGIN = float(os.getenv("SUBTITLE_TOP_MARGIN", "40"))
 SUBTITLE_MIN_BOTTOM_MARGIN = float(os.getenv("SUBTITLE_MIN_BOTTOM_MARGIN", "80"))
-FACE_SAMPLE_FRAMES = int(os.getenv("FACE_SAMPLE_FRAMES", "12"))
+FACE_SAMPLE_FRAMES = int(os.getenv("FACE_SAMPLE_FRAMES", "24"))
 
-SIGN_DURATION = float(os.getenv("SIGN_DURATION", "3"))
+SIGN_DURATION = float(os.getenv("SIGN_DURATION", "5"))
 SIGN_FONT = os.getenv("SIGN_FONT", "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf")
 SIGN_FONT_NAME = os.getenv("SIGN_FONT_NAME", "Liberation Sans")
 SIGN_FONT_SCALE = float(os.getenv("SIGN_FONT_SCALE", "0.06"))
@@ -182,6 +183,7 @@ def _run(cmd: list, cwd=None) -> str:
     )
     output = []
     chunk = []
+    last_progress = 0.0
     while True:
         ch = process.stdout.read(1)
         if ch == "":
@@ -191,8 +193,17 @@ def _run(cmd: list, cwd=None) -> str:
             chunk = []
             if part:
                 output.append(part)
-                sys.stdout.write(part + "\n")
-                sys.stdout.flush()
+                if ch == "\n":
+                    sys.stdout.write(part + "\n")
+                    sys.stdout.flush()
+                else:
+                    # Progreso de tqdm (carriage return): limitar a una línea cada 2s
+                    # para no inundar el log y dejar la terminal bloqueada.
+                    now = time.time()
+                    if now - last_progress >= 2.0:
+                        last_progress = now
+                        sys.stdout.write(part + "\n")
+                        sys.stdout.flush()
         else:
             chunk.append(ch)
     if chunk:
@@ -395,7 +406,31 @@ def _get_face_cascade():
     return _face_cascade
 
 
+def _robust_extent(values: list, high: bool) -> float:
+    """Extremo robusto del movimiento: percentil 95 (abajo) o 5 (arriba).
+
+    Se usa un percentil casi extremo en vez de min/max para no depender de una única
+    detección espuria (falso positivo de Haar) que estire el envolvente sin motivo,
+    pero cubriendo prácticamente todo el recorrido real de la cara.
+    """
+    ordered = sorted(values)
+    n = len(ordered)
+    if n == 1:
+        return ordered[0]
+    pct = 0.95 if high else 0.05
+    idx = (n - 1) * pct
+    lo = int(idx)
+    hi = min(lo + 1, n - 1)
+    frac = idx - lo
+    return ordered[lo] * (1.0 - frac) + ordered[hi] * frac
+
+
 def detect_face_region(clip_path: str, target_width: int, target_height: int) -> dict | None:
+    """Devuelve el envolvente vertical por el que se mueve la cara durante el clip.
+
+    En vez de una posición media, se calculan el extremo superior y el inferior del
+    recorrido de la cara, para colocar subtítulo y cartel fuera de toda esa franja.
+    """
     import cv2
     cascade = _get_face_cascade()
     if cascade.empty():
@@ -431,10 +466,14 @@ def detect_face_region(clip_path: str, target_width: int, target_height: int) ->
             bottoms.append(float((y + h) * target_height / fh))
         if not tops:
             return None
-        tops.sort()
-        bottoms.sort()
-        top = tops[len(tops) // 2]
-        bottom = bottoms[len(bottoms) // 2]
+        # Rango de movimiento de la cara (no una única posición), para que el subtítulo
+        # y el cartel queden siempre fuera de la zona por la que pasa la cara.
+        top = _robust_extent(tops, high=False)
+        bottom = _robust_extent(bottoms, high=True)
+        logger.info(
+            "Cara (envolvente de movimiento): top=%.0f bottom=%.0f (de %d muestras).",
+            top, bottom, len(tops),
+        )
         return {"top": round(top, 1), "bottom": round(bottom, 1)}
     finally:
         cap.release()
@@ -573,8 +612,9 @@ def _compute_layout(face_region, sign_box_h, subtitle_line_height):
     """Coloca subtítulo y cartel de forma coordinada.
 
     Devuelve (subtitle_margin_v, sign_box_top). Sin cara o sin conflicto se mantiene
-    el layout por defecto (subtítulo centrado, cartel debajo). Si el subtítulo taparía
-    la cara, se baja y, habiendo cartel, los tres huecos (cara->cartel, cartel->subtítulo,
+    el layout por defecto (subtítulo centrado, cartel centrado simétricamente en el
+    hueco entre subtítulo y borde inferior). Si el subtítulo taparía la cara, se baja
+    y, habiendo cartel, los tres huecos (cara->cartel, cartel->subtítulo,
     subtítulo->borde inferior) se reparten de forma equivalente cuando hay sitio.
     """
     subtitle_top_centered = (CLIP_HEIGHT - subtitle_line_height) / 2.0
@@ -591,8 +631,12 @@ def _compute_layout(face_region, sign_box_h, subtitle_line_height):
         subtitle_margin_v = int(round(CLIP_HEIGHT - subtitle_bottom))
         if sign_box_h is None:
             return subtitle_margin_v, None
-        if subtitle_bottom + SIGN_GAP + sign_box_h <= CLIP_HEIGHT - SIGN_BOTTOM_MARGIN:
-            sign_box_top = subtitle_bottom + SIGN_GAP
+        # Cartel centrado simétricamente en el hueco entre el subtítulo y el borde
+        # inferior: misma separación por arriba (subtítulo->cartel) que por abajo
+        # (cartel->borde inferior).
+        available = CLIP_HEIGHT - SIGN_BOTTOM_MARGIN - subtitle_bottom
+        if available >= sign_box_h + 2 * SIGN_GAP:
+            sign_box_top = subtitle_bottom + (available - sign_box_h) / 2.0
         else:
             sign_box_top = max(subtitle_top - SIGN_GAP - sign_box_h, SIGN_TOP_MARGIN)
         return subtitle_margin_v, sign_box_top

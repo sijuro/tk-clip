@@ -1,6 +1,6 @@
 FROM python:3.12-slim
 
-# libgomp1: requerido por CTranslate2 (OpenMP).
+# libgomp1: OpenMP (CTranslate2/ultralytics).
 # fonts-liberation: fuentes para el filtro `subtitles` de ffmpeg (libass).
 # git: solo para clonar Autocrop-vertical durante el build.
 RUN apt-get update && \
@@ -16,24 +16,18 @@ RUN apt-get update && \
 RUN mkdir -p /usr/share/fonts/truetype/tkclip && \
     python -c "import urllib.request; urllib.request.urlretrieve('https://cdn.jsdelivr.net/fontsource/fonts/quicksand@latest/latin-700-normal.ttf', '/usr/share/fonts/truetype/tkclip/Quicksand-Bold.ttf')"
 
-# faster-whisper + librerías NVIDIA (cuBLAS/cuDNN 9) + SDK OpenAI (DeepSeek)
-# + dependencias de Autocrop-vertical (opencv-headless, scenedetect, ultralytics/torch).
-# torch se instala en modo CPU-only: la GTX 1050 (driver CUDA 12.3) no puede usar
-# torch compilado con CUDA 13, y así se evitan ~2 GB de librerías CUDA innecesarias.
-RUN pip install --no-cache-dir torch torchvision --index-url https://download.pytorch.org/whl/cpu
+# Dependencias de Autocrop-vertical (opencv-headless, scenedetect, ultralytics/torch).
+# torch con CUDA (cu121) para que YOLOv8/Autocrop use la GPU.
+# La GTX 1050 es Pascal (sm_61): los wheels cu126/cu128 (torch>=2.6) ya no incluyen
+# kernel para sm_61, así que fijamos cu121 + torch 2.4.1 (último estable que sí lo trae).
+RUN pip install --no-cache-dir torch==2.4.1 torchvision==0.19.1 --index-url https://download.pytorch.org/whl/cu121
 RUN pip install --no-cache-dir \
     fastapi "uvicorn[standard]" \
-    faster-whisper "av<19" \
-    nvidia-cublas-cu12 "nvidia-cudnn-cu12==9.*" nvidia-cuda-runtime-cu12 \
-    openai \
     "opencv-python-headless<5" "opencv-python<5" \
     "scenedetect>=0.6,<0.7" \
     "ultralytics>=8.0,<9.0" \
     tqdm numpy
 
-# CTranslate2 (faster-whisper) carga cuBLAS/cuDNN/cudart por dlopen en tiempo de
-# ejecución; glibc cachea LD_LIBRARY_PATH al arrancar, así que debe fijarse aquí.
-ENV LD_LIBRARY_PATH="/usr/local/lib/python3.12/site-packages/nvidia/cublas/lib:/usr/local/lib/python3.12/site-packages/nvidia/cudnn/lib:/usr/local/lib/python3.12/site-packages/nvidia/cuda_runtime/lib"
 
 # ffmpeg + ffprobe estáticos (sin apt-get)
 RUN python -c "\

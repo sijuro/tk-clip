@@ -42,6 +42,18 @@ services:
       - HF_HOME=/data/hf-cache
       - HOME=/data/hf-cache
       - AUTOCROP_ENCODER=${AUTOCROP_ENCODER:-auto}
+      - BOTTOM_SAFE_MARGIN=${BOTTOM_SAFE_MARGIN:-400}
+      - ZOOMOUT_MIN_SCALE=${ZOOMOUT_MIN_SCALE:-0.5}
+      - BLUR_SIGMA=${BLUR_SIGMA:-20}
+      # Seguimiento de cara de Autocrop: detección por fotograma + filtro alfa-beta
+      # (sin retardo en movimientos rápidos). Bajar TRACK_EVERY_FRAMES>1 acelera el
+      # proceso a costa de redetectar menos; subir TRACK_BETA/TRACK_FAST_PX responde antes.
+      - TRACK_EVERY_FRAMES=${TRACK_EVERY_FRAMES:-1}
+      - TRACK_SMOOTHING=${TRACK_SMOOTHING:-0.5}
+      - TRACK_BETA=${TRACK_BETA:-0.4}
+      - TRACK_FAST_PX=${TRACK_FAST_PX:-40}
+      - TRACK_LOST_FRAMES=${TRACK_LOST_FRAMES:-4}
+      - TRACK_MAX_VEL_FRAC=${TRACK_MAX_VEL_FRAC:-0.12}
     volumes:
       - ./editor:/app
       - ./videos:/data/videos

@@ -79,7 +79,6 @@ SUBTITLE_OUTLINE = 4
 SUBTITLE_SHADOW = 2
 SUBTITLE_FACE_GAP = float(os.getenv("SUBTITLE_FACE_GAP", "24"))
 SUBTITLE_TOP_MARGIN = float(os.getenv("SUBTITLE_TOP_MARGIN", "40"))
-SUBTITLE_MIN_BOTTOM_MARGIN = float(os.getenv("SUBTITLE_MIN_BOTTOM_MARGIN", "80"))
 FACE_SAMPLE_FRAMES = int(os.getenv("FACE_SAMPLE_FRAMES", "24"))
 
 SIGN_DURATION = float(os.getenv("SIGN_DURATION", "5"))
@@ -92,6 +91,21 @@ SIGN_GAP = int(os.getenv("SIGN_GAP", "16"))
 SIGN_TOP_MARGIN = int(os.getenv("SIGN_TOP_MARGIN", "80"))
 SIGN_BOTTOM_MARGIN = int(os.getenv("SIGN_BOTTOM_MARGIN", "80"))
 SIGN_EDGE_MARGIN = int(os.getenv("SIGN_EDGE_MARGIN", "24"))
+
+# --- Reserva de la UI de TikTok y disposición por tercios ---
+# Franja inferior que ocupa la UI de TikTok (título, nombre de cuenta, etc.).
+# NUNCA se escribe texto ahí. Se define en píxeles sobre un lienzo de referencia
+# de 1920 de alto y se escala proporcionalmente a la altura real del clip.
+BOTTOM_SAFE_MARGIN = float(os.getenv("BOTTOM_SAFE_MARGIN", "400"))
+BOTTOM_SAFE_REF_HEIGHT = 1920.0
+# Número de tercios en los que se divide el vídeo para decidir la disposición.
+LAYOUT_THIRDS = int(os.getenv("LAYOUT_THIRDS", "3"))
+# Zoom-out: si la cara no deja hueco, se reencuadra recortando MÁS ANCHO del vídeo
+# original (nunca escalando), en pasos de ZOOMOUT_STEP y hasta este mínimo. El hueco
+# sobrante (arriba/abajo) se rellena con una copia desenfocada del propio vídeo.
+ZOOMOUT_MIN_SCALE = float(os.getenv("ZOOMOUT_MIN_SCALE", "0.5"))
+ZOOMOUT_STEP = float(os.getenv("ZOOMOUT_STEP", "0.02"))
+BLUR_SIGMA = float(os.getenv("BLUR_SIGMA", "20"))
 
 
 # --- Modelos de petición ---
@@ -233,12 +247,12 @@ def extract_segment(input_path: str, start: float, end: float, segment_path: str
     ])
 
 
-def autocrop(segment_path: str, out_path: str):
+def autocrop(segment_path: str, out_path: str, ratio: str | None = None):
     _run([
         sys.executable, AUTOCROP_SCRIPT,
         "-i", segment_path,
         "-o", out_path,
-        "--ratio", AUTOCROP_RATIO,
+        "--ratio", ratio or AUTOCROP_RATIO,
         "--quality", AUTOCROP_QUALITY,
         "--encoder", AUTOCROP_ENCODER,
     ])
@@ -479,23 +493,191 @@ def detect_face_region(clip_path: str, target_width: int, target_height: int) ->
         cap.release()
 
 
+def _bottom_safe_margin(height: int) -> int:
+    """Franja inferior reservada a la UI de TikTok, escalada a la altura del clip."""
+    return int(round(BOTTOM_SAFE_MARGIN * height / BOTTOM_SAFE_REF_HEIGHT))
+
+
+def _face_third(face_region: dict, height: int) -> str:
+    """Tercio del vídeo (superior/medio/inferior) en el que se sitúa la cara."""
+    center = (face_region["top"] + face_region["bottom"]) / 2.0
+    if center < height / LAYOUT_THIRDS:
+        return "upper"
+    if center < height * 2 / LAYOUT_THIRDS:
+        return "middle"
+    return "lower"
+
+
+# Colocación de subtítulo y cartel según el tercio de la cara ("alejar del
+# rostro"). Cada elemento define su ancla dentro del hueco y de qué lado de la
+# cara debe quedar: en el tercio superior ambos van debajo de la cara; en el
+# medio, el cartel arriba y el subtítulo abajo; en el inferior, ambos encima.
+_THIRD_ANCHORS = {
+    "upper": (("center", "below"), ("bottom", "below")),
+    "middle": (("bottom", "below"), ("top", "above")),
+    "lower": (("center", "above"), ("top", "above")),
+    "none": (("center", None), ("bottom", None)),
+}
+
+
+def _anchor_y(anchor: str, box_h: float, height: int, safe_bottom: int,
+              top_margin: float, bottom_gap: float) -> float:
+    usable_bottom = height - safe_bottom
+    if anchor == "top":
+        return float(top_margin)
+    if anchor == "center":
+        return (height - box_h) / 2.0
+    return float(usable_bottom - bottom_gap - box_h)
+
+
+def _place_away_from_face(anchor, box_h, height, safe_bottom, top_margin,
+                          bottom_gap, face_band, gap, side=None):
+    """Coloca una caja en su ancla y la mantiene del lado pedido respecto a la cara.
+
+    `side` es "below"/"above" (lado fijo según el tercio) o None (recoloca al lado
+    con hueco, usado como último recurso).
+    """
+    usable_bottom = height - safe_bottom
+    y = _anchor_y(anchor, box_h, height, safe_bottom, top_margin, bottom_gap)
+    if face_band is not None:
+        face_top, face_bottom = face_band
+        if side == "below":
+            y = max(y, face_bottom + gap)
+        elif side == "above":
+            y = min(y, face_top - gap - box_h)
+        elif (y + box_h) > (face_top - gap) and y < (face_bottom + gap):
+            # Recolocación: prueba el lado pedido y, si no cabe, el contrario.
+            below = face_bottom + gap
+            above = face_top - gap - box_h
+            prefer_below = (y + box_h / 2.0) >= (face_top + face_bottom) / 2.0
+            for candidate in ([below, above] if prefer_below else [above, below]):
+                if candidate >= top_margin - 0.5 and candidate + box_h <= usable_bottom + 0.5:
+                    y = candidate
+                    break
+            else:
+                y = below if prefer_below else above
+    return max(float(top_margin), min(y, usable_bottom - box_h))
+
+
+def _layout_is_valid(elements, face_band, height, safe_bottom, top_margin) -> bool:
+    """Comprueba que todo cabe sin salirse de la zona útil ni pisar la cara."""
+    usable_bottom = height - safe_bottom
+    eps = 0.5
+    for y, h, _gap in elements:
+        if y < top_margin - eps or y + h > usable_bottom + eps:
+            return False
+    if face_band is not None:
+        face_top, face_bottom = face_band
+        if face_bottom > usable_bottom + eps:
+            return False
+        for y, h, gap in elements:
+            if (y + h) > (face_top - gap) + eps and y < (face_bottom + gap) - eps:
+                return False
+    for i in range(len(elements)):
+        for j in range(i + 1, len(elements)):
+            y1, h1, _ = elements[i]
+            y2, h2, _ = elements[j]
+            if (y1 + h1) > (y2 - SIGN_GAP) + eps and y1 < (y2 + h2 + SIGN_GAP) - eps:
+                return False
+    return True
+
+
+def _layout_at_scale(face_region, sign_box_h, subtitle_line_height, scale, third, safe_bottom,
+                     relocate=False):
+    """Calcula la posición de subtítulo y cartel para una escala de zoom-out dada.
+
+    Con `relocate=True` se permite mover cada elemento al lado con hueco respecto a
+    la cara (rompiendo la regla del tercio) como último recurso.
+    """
+    height = CLIP_HEIGHT
+    face_band = None
+    if face_region is not None:
+        # El vídeo se reduce y se centra; la cara se desplaza y encoge con él.
+        offset = (height - height * scale) / 2.0
+        face_band = (
+            offset + face_region["top"] * scale,
+            offset + face_region["bottom"] * scale,
+        )
+
+    (sub_anchor, sub_side), (sign_anchor, sign_side) = _THIRD_ANCHORS[third]
+    if relocate:
+        sub_side = sign_side = None
+
+    sub_y = _place_away_from_face(
+        sub_anchor, subtitle_line_height, height, safe_bottom,
+        SUBTITLE_TOP_MARGIN, 0, face_band, SUBTITLE_FACE_GAP, sub_side,
+    )
+    elements = [(sub_y, subtitle_line_height, SUBTITLE_FACE_GAP)]
+    sign_y = None
+    if sign_box_h is not None:
+        sign_y = _place_away_from_face(
+            sign_anchor, sign_box_h, height, safe_bottom,
+            SIGN_TOP_MARGIN, SIGN_BOTTOM_MARGIN, face_band, SIGN_GAP, sign_side,
+        )
+        elements.append((sign_y, sign_box_h, SIGN_GAP))
+
+    valid = _layout_is_valid(elements, face_band, height, safe_bottom, SUBTITLE_TOP_MARGIN)
+    return sub_y, sign_y, valid
+
+
+def _compute_layout(face_region, sign_box_h, subtitle_line_height, min_scale=None):
+    """Devuelve (subtitle_margin_v, sign_box_top, scale).
+
+    Decide la posición del subtítulo y del cartel según el tercio en el que esté
+    la cara. Si con el encuadre original no hay hueco (la cara es demasiado
+    grande), reduce la escala del vídeo (zoom-out) hasta que ambos quepan sin
+    invadir la franja inferior reservada a la UI de TikTok. `min_scale` acota el
+    máximo zoom-out posible (p. ej. si el original no da más ancho para recortar).
+    """
+    height = CLIP_HEIGHT
+    safe_bottom = _bottom_safe_margin(height)
+    floor = ZOOMOUT_MIN_SCALE if min_scale is None else max(ZOOMOUT_MIN_SCALE, min_scale)
+
+    if face_region is None:
+        sub_y, sign_y, _ = _layout_at_scale(
+            None, sign_box_h, subtitle_line_height, 1.0, "none", safe_bottom
+        )
+        scale = 1.0
+    else:
+        third = _face_third(face_region, height)
+        scale = 1.0
+        while True:
+            sub_y, sign_y, valid = _layout_at_scale(
+                face_region, sign_box_h, subtitle_line_height, scale, third, safe_bottom
+            )
+            if valid or scale <= floor + 1e-9:
+                break
+            scale = max(floor, round(scale - ZOOMOUT_STEP, 4))
+        if not valid:
+            # Ni con el máximo zoom-out cabe en el tercio: último recurso, mover
+            # subtítulo/cartel al lado con hueco para no tapar la cara.
+            alt_sub, alt_sign, alt_valid = _layout_at_scale(
+                face_region, sign_box_h, subtitle_line_height, scale, third, safe_bottom,
+                relocate=True,
+            )
+            if alt_valid:
+                sub_y, sign_y, valid = alt_sub, alt_sign, True
+        logger.info(
+            "Layout de tercios: tercio=%s escala=%.2f subtítulo_top=%.0f cartel_top=%s%s",
+            third, scale, sub_y, None if sign_y is None else round(sign_y, 1),
+            "" if valid else " (sin hueco)",
+        )
+
+    subtitle_margin_v = int(round(height - sub_y - subtitle_line_height))
+    return subtitle_margin_v, sign_y, scale
+
+
 def compute_subtitle_margin_v(face_region: dict | None, height: int, line_height: float) -> int:
-    subtitle_top = (height - line_height) / 2.0
-    if face_region:
-        face_bottom = face_region["bottom"]
-        if subtitle_top < face_bottom + SUBTITLE_FACE_GAP:
-            subtitle_top = face_bottom + SUBTITLE_FACE_GAP
-    max_top = height - SUBTITLE_MIN_BOTTOM_MARGIN - line_height
-    subtitle_top = min(subtitle_top, max_top)
-    subtitle_top = max(subtitle_top, SUBTITLE_TOP_MARGIN)
-    return int(round(height - subtitle_top - line_height))
+    margin_v, _sign_top, _scale = _compute_layout(face_region, None, line_height)
+    return margin_v
 
 
-def _subtitle_margin_v_for_clip(clip_path: str, width: int, height: int) -> int:
+def _layout_for_clip(clip_path: str, width: int, height: int, sign_box_h: float | None = None,
+                     min_scale: float | None = None):
     fontsize = _subtitle_fontsize(width)
     line_height = _subtitle_line_height(fontsize)
     face_region = detect_face_region(clip_path, width, height)
-    return compute_subtitle_margin_v(face_region, height, line_height)
+    return _compute_layout(face_region, sign_box_h, line_height, min_scale=min_scale)
 
 
 def build_karaoke_ass(words: list, offset: float, width: int, height: int, margin_v: int | None = None) -> str:
@@ -608,70 +790,6 @@ def _sign_metrics(sign_text: str) -> dict:
     }
 
 
-def _compute_layout(face_region, sign_box_h, subtitle_line_height):
-    """Coloca subtítulo y cartel de forma coordinada.
-
-    Devuelve (subtitle_margin_v, sign_box_top). Sin cara o sin conflicto se mantiene
-    el layout por defecto (subtítulo centrado, cartel centrado simétricamente en el
-    hueco entre subtítulo y borde inferior). Si el subtítulo taparía la cara, se baja
-    y, habiendo cartel, los tres huecos (cara->cartel, cartel->subtítulo,
-    subtítulo->borde inferior) se reparten de forma equivalente cuando hay sitio.
-    """
-    subtitle_top_centered = (CLIP_HEIGHT - subtitle_line_height) / 2.0
-    subtitle_max_top = CLIP_HEIGHT - SUBTITLE_MIN_BOTTOM_MARGIN - subtitle_line_height
-
-    conflict = (
-        face_region is not None
-        and subtitle_top_centered < face_region["bottom"] + SUBTITLE_FACE_GAP
-    )
-
-    if not conflict:
-        subtitle_top = subtitle_top_centered
-        subtitle_bottom = subtitle_top + subtitle_line_height
-        subtitle_margin_v = int(round(CLIP_HEIGHT - subtitle_bottom))
-        if sign_box_h is None:
-            return subtitle_margin_v, None
-        # Cartel centrado simétricamente en el hueco entre el subtítulo y el borde
-        # inferior: misma separación por arriba (subtítulo->cartel) que por abajo
-        # (cartel->borde inferior).
-        available = CLIP_HEIGHT - SIGN_BOTTOM_MARGIN - subtitle_bottom
-        if available >= sign_box_h + 2 * SIGN_GAP:
-            sign_box_top = subtitle_bottom + (available - sign_box_h) / 2.0
-        else:
-            sign_box_top = max(subtitle_top - SIGN_GAP - sign_box_h, SIGN_TOP_MARGIN)
-        return subtitle_margin_v, sign_box_top
-
-    face_top = face_region["top"]
-    face_bottom = face_region["bottom"]
-
-    if sign_box_h is None:
-        subtitle_top = min(face_bottom + SUBTITLE_FACE_GAP, subtitle_max_top)
-        subtitle_top = max(subtitle_top, SUBTITLE_TOP_MARGIN)
-        subtitle_margin_v = int(round(CLIP_HEIGHT - subtitle_top - subtitle_line_height))
-        return subtitle_margin_v, None
-
-    total = CLIP_HEIGHT - face_bottom - sign_box_h - subtitle_line_height
-    if total >= 3 * SIGN_GAP:
-        gap = total / 3.0
-        sign_box_top = face_bottom + gap
-        subtitle_top = face_bottom + gap + sign_box_h + gap
-        subtitle_top = min(subtitle_top, subtitle_max_top)
-    else:
-        # no hay hueco: subtítulo pegado al margen inferior, cartel encima sin solapar
-        subtitle_top = subtitle_max_top
-        sign_box_top = subtitle_top - SIGN_GAP - sign_box_h
-        if sign_box_top < face_bottom:
-            if face_top - SIGN_GAP - sign_box_h >= SIGN_TOP_MARGIN:
-                sign_box_top = face_top - SIGN_GAP - sign_box_h
-            else:
-                sign_box_top = SIGN_TOP_MARGIN
-        sign_box_top = max(sign_box_top, SIGN_TOP_MARGIN)
-
-    subtitle_bottom = subtitle_top + subtitle_line_height
-    subtitle_margin_v = int(round(CLIP_HEIGHT - subtitle_bottom))
-    return subtitle_margin_v, sign_box_top
-
-
 def _sign_ass(sign_text: str, box_top: float) -> tuple[str, str]:
     m = _sign_metrics(sign_text)
     box_x = m["box_x"]
@@ -710,10 +828,39 @@ def _sign_ass(sign_text: str, box_top: float) -> tuple[str, str]:
     return box_ass, text_ass
 
 
-def burn_subtitles(clip_path: str, ass_path: str | None, out_path: str, sign: str | None = None, sign_box_top: float | None = None):
-    filters = [f"scale={CLIP_WIDTH}:{CLIP_HEIGHT}"]
+def _composite_filter(scale: float) -> str:
+    """Encadena la base de vídeo: recorte ancho (zoom-out) + fondo desenfocado.
+
+    El vídeo de entrada ya llega reencuadrado más ancho (ver `autocrop --ratio`),
+    con relación de aspecto 9:16 dividida por `scale`. Se ajusta al ancho completo
+    (CLIP_WIDTH), por lo que su alto es CLIP_HEIGHT*scale: queda a ancho completo,
+    sin deformar, y el vídeo desenfocado asoma solo arriba y abajo, nunca a los
+    lados. Con escala 1 no hay zoom ni fondo.
+    """
+    width, height = CLIP_WIDTH, CLIP_HEIGHT
+    if scale >= 0.999:
+        return f"[0:v]scale={width}:{height}[canvas]"
+
+    fg_h = max(2, int(round(height * scale)))
+    fg_h -= fg_h % 2  # libx264/yuv420p exige dimensiones pares
+    y = (height - fg_h) // 2
+    return (
+        f"[0:v]split=2[bg][fg];"
+        f"[bg]scale={width}:{height}:force_original_aspect_ratio=increase,"
+        f"crop={width}:{height},gblur=sigma={BLUR_SIGMA:g}[bgb];"
+        f"[fg]scale={width}:{fg_h}[fgs];"
+        f"[bgb][fgs]overlay=0:{y}[canvas]"
+    )
+
+
+def burn_subtitles(clip_path: str, ass_path: str | None, out_path: str, sign: str | None = None,
+                   sign_box_top: float | None = None, scale: float = 1.0):
+    parts = [_composite_filter(scale)]
+    last = "canvas"
+
     if ass_path:
-        filters.append(f"subtitles={ass_path}")
+        parts.append(f"[{last}]subtitles={ass_path}[v_sub]")
+        last = "v_sub"
 
     sign_paths = []
     if sign and sign.strip() and sign_box_top is not None:
@@ -726,15 +873,18 @@ def burn_subtitles(clip_path: str, ass_path: str | None, out_path: str, sign: st
         with open(text_path, "w", encoding="utf-8") as handle:
             handle.write(text_ass)
         sign_paths = [box_path, text_path]
-        filters.append(f"ass={box_path}")
-        filters.append(f"ass={text_path}")
+        parts.append(f"[{last}]ass={box_path}[v_box]")
+        parts.append(f"[v_box]ass={text_path}[v_sign]")
+        last = "v_sign"
 
-    vf = ",".join(filters)
+    filter_complex = ";".join(parts)
     try:
         _run([
             "ffmpeg", "-y",
             "-i", clip_path,
-            "-vf", vf,
+            "-filter_complex", filter_complex,
+            "-map", f"[{last}]",
+            "-map", "0:a?",
             "-c:v", "libx264", "-preset", "fast", "-crf", "23",
             "-c:a", "aac", "-b:a", "128k",
             "-movflags", "+faststart",
@@ -804,39 +954,67 @@ def make_clip_endpoint(req: MakeClipRequest):
         clip_id = str(uuid.uuid4())
         segment_path = os.path.join(clips_dir, f"{clip_id}_seg.mp4")
         vertical_path = os.path.join(clips_dir, f"{clip_id}_v.mp4")
+        wide_path = os.path.join(clips_dir, f"{clip_id}_wide.mp4")
         final_path = os.path.join(clips_dir, f"{clip_id}.mp4")
 
         extract_segment(path, req.start, req.end, segment_path)
         try:
             autocrop(segment_path, vertical_path)
-        finally:
-            if not KEEP_INTERMEDIATES and os.path.exists(segment_path):
-                os.remove(segment_path)
 
-        if words or sign_text:
-            ass_path = os.path.join(clips_dir, f"{clip_id}.ass") if words else None
-            face_region = detect_face_region(vertical_path, CLIP_WIDTH, CLIP_HEIGHT)
-            subtitle_line_height = _subtitle_line_height(_subtitle_fontsize(CLIP_WIDTH))
-            sign_box_h = _sign_metrics(sign_text)["box_h"] if sign_text else None
-            margin_v, sign_box_top = _compute_layout(face_region, sign_box_h, subtitle_line_height)
-            if face_region:
-                logger.info(
-                    "Cara detectada: top=%s bottom=%s -> subtítulo margin_v=%s, cartel top=%s",
-                    face_region.get("top"), face_region.get("bottom"), margin_v,
-                    None if sign_box_top is None else round(sign_box_top, 1),
+            if words or sign_text:
+                ass_path = os.path.join(clips_dir, f"{clip_id}.ass") if words else None
+                face_region = detect_face_region(vertical_path, CLIP_WIDTH, CLIP_HEIGHT)
+                subtitle_line_height = _subtitle_line_height(_subtitle_fontsize(CLIP_WIDTH))
+                sign_box_h = _sign_metrics(sign_text)["box_h"] if sign_text else None
+
+                # El zoom-out se hace recortando MÁS ANCHO del vídeo original (nunca
+                # escalando): el recorte no puede ser más ancho que el fotograma,
+                # lo que fija la escala mínima alcanzable.
+                min_scale = None
+                seg_meta = probe(segment_path)
+                seg_w, seg_h = seg_meta.get("width"), seg_meta.get("height")
+                if seg_w and seg_h:
+                    # Un recorte de relación 9:(16*escala) no puede ser más ancho que
+                    # el fotograma original; margen del 1% para evitar desbordes de
+                    # redondeo. Si el original ya es 9:16 no hay ancho extra (1.0).
+                    min_scale = min(1.0, (9.0 / 16.0) * seg_h / seg_w * 1.01)
+
+                margin_v, sign_box_top, scale = _compute_layout(
+                    face_region, sign_box_h, subtitle_line_height, min_scale=min_scale
                 )
-            if words:
-                with open(ass_path, "w", encoding="utf-8") as handle:
-                    handle.write(build_karaoke_ass(words, req.start, CLIP_WIDTH, CLIP_HEIGHT, margin_v))
-            try:
-                burn_subtitles(vertical_path, ass_path, final_path, sign=sign_text, sign_box_top=sign_box_top)
-            finally:
-                if ass_path and not KEEP_INTERMEDIATES and os.path.exists(ass_path):
-                    os.remove(ass_path)
-            if not KEEP_INTERMEDIATES and os.path.exists(vertical_path):
-                os.remove(vertical_path)
-        else:
-            os.replace(vertical_path, final_path)
+
+                burn_path = vertical_path
+                if scale < 0.999 and seg_w and seg_h:
+                    # Reencuadre más ancho en lugar de escalar: p. ej. escala 0.8 ->
+                    # ratio 9000:12800 (más ancho que 9:16), que al ajustarse a 1080
+                    # de ancho deja el alto justo para subtítulo y cartel.
+                    ratio = f"{9 * 1000}:{int(round(16 * scale * 1000))}"
+                    logger.info("Zoom-out por recorte ancho: ratio=%s (escala=%.2f)", ratio, scale)
+                    autocrop(segment_path, wide_path, ratio=ratio)
+                    burn_path = wide_path
+
+                if face_region:
+                    logger.info(
+                        "Cara detectada: top=%s bottom=%s -> subtítulo margin_v=%s, cartel top=%s, zoom=%.2f",
+                        face_region.get("top"), face_region.get("bottom"), margin_v,
+                        None if sign_box_top is None else round(sign_box_top, 1), scale,
+                    )
+                if words:
+                    with open(ass_path, "w", encoding="utf-8") as handle:
+                        handle.write(build_karaoke_ass(words, req.start, CLIP_WIDTH, CLIP_HEIGHT, margin_v))
+                try:
+                    burn_subtitles(burn_path, ass_path, final_path, sign=sign_text,
+                                   sign_box_top=sign_box_top, scale=scale)
+                finally:
+                    if ass_path and not KEEP_INTERMEDIATES and os.path.exists(ass_path):
+                        os.remove(ass_path)
+            else:
+                os.replace(vertical_path, final_path)
+        finally:
+            if not KEEP_INTERMEDIATES:
+                for intermediate in (segment_path, vertical_path, wide_path):
+                    if os.path.exists(intermediate):
+                        os.remove(intermediate)
 
         metadata = probe(final_path)
 
@@ -865,13 +1043,15 @@ def subtitle_endpoint(req: SubtitleRequest):
     out_path = os.path.join(out_dir, f"{key}_sub.mp4")
     ass_path = os.path.join(out_dir, f"{key}_sub.ass")
 
-    ass_content = build_karaoke_ass(words, req.start, CLIP_WIDTH, CLIP_HEIGHT,
-                                    _subtitle_margin_v_for_clip(clip_path, CLIP_WIDTH, CLIP_HEIGHT))
+    # El endpoint recibe un clip ya vertical (sin acceso al original), así que no
+    # puede reencuadrar más ancho: no se hace zoom-out para no deformar el vídeo.
+    margin_v, _sign_top, scale = _layout_for_clip(clip_path, CLIP_WIDTH, CLIP_HEIGHT, min_scale=1.0)
+    ass_content = build_karaoke_ass(words, req.start, CLIP_WIDTH, CLIP_HEIGHT, margin_v)
     with open(ass_path, "w", encoding="utf-8") as handle:
         handle.write(ass_content)
 
     try:
-        burn_subtitles(clip_path, ass_path, out_path)
+        burn_subtitles(clip_path, ass_path, out_path, scale=scale)
     finally:
         if not KEEP_INTERMEDIATES and os.path.exists(ass_path):
             os.remove(ass_path)

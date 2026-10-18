@@ -4,3 +4,4 @@ cache/
 *.mp4
 __pycache__/
 cookies.txt
+.tiktok_token.json

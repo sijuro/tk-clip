@@ -92,6 +92,30 @@ services:
     user: "${UID:-1000}:${GID:-1000}"
     ports:
       - "8002:8002"
+    environment:
+      # Credenciales de la app de TikTok for Developers (Content Posting API).
+      - TIKTOK_CLIENT_KEY=${TIKTOK_CLIENT_KEY}
+      - TIKTOK_CLIENT_SECRET=${TIKTOK_CLIENT_SECRET}
+      # Debe coincidir EXACTAMENTE con el redirect URI registrado en la app.
+      - TIKTOK_REDIRECT_URI=${TIKTOK_REDIRECT_URI:-http://localhost:8002/auth/callback}
+      # video.upload = borrador en bandeja (sin revisión). video.publish = directo.
+      - TIKTOK_SCOPES=${TIKTOK_SCOPES:-user.info.basic,video.upload}
+      # inbox = el clip llega a tu bandeja y lo apruebas en la app (recomendado).
+      # direct = se publica solo en tu perfil (requiere auditoría para ser público).
+      - TIKTOK_POST_MODE=${TIKTOK_POST_MODE:-inbox}
+      # Solo se usa con TIKTOK_POST_MODE=direct.
+      - TIKTOK_PRIVACY_LEVEL=${TIKTOK_PRIVACY_LEVEL:-SELF_ONLY}
+      - TIKTOK_DISABLE_COMMENT=${TIKTOK_DISABLE_COMMENT:-false}
+      - TIKTOK_DISABLE_DUET=${TIKTOK_DISABLE_DUET:-false}
+      - TIKTOK_DISABLE_STITCH=${TIKTOK_DISABLE_STITCH:-false}
+      - TIKTOK_IS_AIGC=${TIKTOK_IS_AIGC:-false}
+      - TIKTOK_CHUNK_SIZE=${TIKTOK_CHUNK_SIZE:-10485760}
+      - TIKTOK_POLL_INTERVAL=${TIKTOK_POLL_INTERVAL:-5}
+      - TIKTOK_POLL_TIMEOUT=${TIKTOK_POLL_TIMEOUT:-300}
+      # Reintentos por chunk ante 5xx/red del endpoint de subida de TikTok.
+      - TIKTOK_UPLOAD_RETRIES=${TIKTOK_UPLOAD_RETRIES:-4}
+      - TIKTOK_UPLOAD_RETRY_BACKOFF=${TIKTOK_UPLOAD_RETRY_BACKOFF:-3}
+      - TIKTOK_TOKEN_FILE=${TIKTOK_TOKEN_FILE:-/app/.tiktok_token.json}
     volumes:
       - ./uploader:/app
       - ./videos:/data/videos

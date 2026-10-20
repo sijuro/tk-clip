@@ -14,11 +14,31 @@ La orquestación la hace **Prefect** (antes n8n).
 | `transcriber` | 8003 | `POST /transcribe` (Whisper) y `POST /plan-cuts` (DeepSeek elige los cortes) |
 | `editor` | 8001 | `POST /make-clip` — autocrop 9:16 + subtítulos karaoke + cartel |
 | `uploader` | 8002 | `POST /upload` — publica en TikTok (inbox/direct) |
+| `bot` | 8004 | Bot de Telegram: lanza el pipeline, aprueba clips y programa subidas |
 | `prefect-server` | 4200 | API + UI de Prefect |
 | `prefect-worker` | — | Ejecuta los flows |
 
 Todos comparten el volumen `./videos` (`/data/videos`) para las transcripciones
 (`videos/transcripts/`) y los clips (`videos/clips/<id>/`).
+
+## Bot de Telegram (flujo completo)
+
+El servicio `bot` (puerto 8004, estado en el volumen `bot_state`) permite hacer
+todo desde Telegram:
+
+1. `/nuevo` pide **URL**, **duración min-max** (p. ej. `30-60`) y **título**, y
+   lanza `process-video` con `send_to_telegram=true`.
+2. Al terminar el render, manda **cada clip con sus botones** `Aprobar`/`Rechazar`.
+3. Los aprobados entran en una **cola**: si está vacía te pregunta la hora del
+   primero; los siguientes se programan cada `UPLOAD_INTERVAL_HOURS` (8 h por
+   defecto).
+4. A su hora, el deployment `upload-scheduled` sube el clip a la **bandeja de
+   TikTok** (`inbox`) y el bot te avisa para que lo publiques a mano.
+5. Cuando la cola queda vacía, el bot te propone **generar otro vídeo**.
+
+Comandos: `/nuevo`, `/programar`, `/start`, `/cancelar`.
+
+Variables: `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, `UPLOAD_INTERVAL_HOURS`.
 
 ## Arranque
 
@@ -42,6 +62,7 @@ docker compose up -d --build
 | `process-queue` | manual | Procesa `prefect/queue/pending.txt` |
 | `publish-pending` | manual | Publica clips bloqueados por la ventana de TikTok |
 | `retry-failed` | manual | Reconcilia clips cuyo render falló |
+| `upload-scheduled` | el bot lo programa | Sube un clip aprobado a su hora (SCHEDULED) |
 
 ```bash
 # Un vídeo concreto (y publicar el resultado)

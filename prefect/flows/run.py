@@ -48,7 +48,20 @@ def build_parser() -> argparse.ArgumentParser:
     publicar.add_argument(
         "--no-publish", dest="publish", action="store_false", help="No publicar (anula el fichero)."
     )
-    parser.set_defaults(publish=None)  # sin flag, decide el fichero/flow
+    telegram = parser.add_mutually_exclusive_group()
+    telegram.add_argument(
+        "--to-telegram",
+        dest="send_to_telegram",
+        action="store_true",
+        help="Enviar los clips al bot de Telegram para aprobarlos (no publica).",
+    )
+    telegram.add_argument(
+        "--no-to-telegram",
+        dest="send_to_telegram",
+        action="store_false",
+        help="No enviar a Telegram (anula el fichero).",
+    )
+    parser.set_defaults(publish=None, send_to_telegram=None)  # sin flag, decide el fichero/flow
     return parser
 
 
@@ -58,6 +71,7 @@ def main(argv: list[str] | None = None) -> dict:
     return process_video(
         url=args.url,
         publish=args.publish,
+        send_to_telegram=args.send_to_telegram,
         caption=args.caption,
         language=args.language,
         clip_min_seconds=args.clip_min_seconds,

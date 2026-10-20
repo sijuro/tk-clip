@@ -15,12 +15,14 @@ DOWNLOADER_URL = _url("DOWNLOADER_URL", "http://downloader:8000")
 TRANSCRIBER_URL = _url("TRANSCRIBER_URL", "http://transcriber:8003")
 EDITOR_URL = _url("EDITOR_URL", "http://editor:8001")
 UPLOADER_URL = _url("UPLOADER_URL", "http://uploader:8002")
+BOT_URL = _url("BOT_URL", "http://bot:8004")
 
 DOWNLOAD_TIMEOUT = float(os.getenv("FLOW_DOWNLOAD_TIMEOUT", "1800"))
 TRANSCRIBE_TIMEOUT = float(os.getenv("FLOW_TRANSCRIBE_TIMEOUT", "3600"))
 PLAN_TIMEOUT = float(os.getenv("FLOW_PLAN_TIMEOUT", "300"))
 RENDER_TIMEOUT = float(os.getenv("FLOW_RENDER_TIMEOUT", "1800"))
 PUBLISH_TIMEOUT = float(os.getenv("FLOW_PUBLISH_TIMEOUT", "900"))
+NOTIFY_TIMEOUT = float(os.getenv("FLOW_NOTIFY_TIMEOUT", "300"))
 
 # Ventana de borradores de TikTok: si ya hay este número de clips enviados a la
 # bandeja en las últimas 24 h, se posponen las publicaciones en vez de fallar.

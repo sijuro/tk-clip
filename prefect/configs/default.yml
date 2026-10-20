@@ -8,7 +8,11 @@
 url: "https://www.youtube.com/watch?v=RGSuq8a6XOw"
 #
 # Claves admitidas: url, publish, caption, language, clip_min_seconds,
-# clip_max_seconds, mode. Lo que pases con --param / en la web gana sobre esto.
+# clip_max_seconds, mode, send_to_telegram. Lo que pases con --param / en la web
+# gana sobre esto.
+#
+# send_to_telegram: true manda los clips renderizados al bot de Telegram para
+# aprobarlos (no publica). Es incompatible con publish: true.
 
 clip_min_seconds: 10
 clip_max_seconds: 50

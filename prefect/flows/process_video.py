@@ -16,6 +16,7 @@ from flows import config, ledger
 from flows.tasks import (
     PublishBlocked,
     download_video,
+    notify_render,
     plan_cuts,
     publish_clip,
     render_clip,
@@ -34,6 +35,7 @@ def _error_text(state) -> str:
 def process_video(
     url: str | None = None,
     publish: bool | None = None,
+    send_to_telegram: bool | None = None,
     caption: str | None = None,
     language: str | None = None,
     clip_min_seconds: float | None = None,
@@ -46,6 +48,9 @@ def process_video(
     Args:
         url: URL del vídeo (YouTube, TikTok, etc.). Obligatoria (aquí o en el fichero).
         publish: si es True, publica cada clip renderizado en TikTok.
+        send_to_telegram: si es True, NO publica y manda los clips al bot de
+            Telegram para que los apruebes (luego se programará la subida).
+            Es incompatible con `publish`.
         caption: título/descripción a usar al publicar.
         language: idioma forzado para Whisper (opcional, autodetectado si es None).
         clip_min_seconds / clip_max_seconds: duración mínima/máxima de cada corte;
@@ -58,6 +63,7 @@ def process_video(
         {
             "url": url,
             "publish": publish,
+            "send_to_telegram": send_to_telegram,
             "caption": caption,
             "language": language,
             "clip_min_seconds": clip_min_seconds,
@@ -73,11 +79,14 @@ def process_video(
             "Falta 'url': pásala con --param url=... o inclúyela en el fichero de config."
         )
     publish = bool(cfg.get("publish", False))
+    send_to_telegram = bool(cfg.get("send_to_telegram", False))
     caption = cfg.get("caption") or ""
     language = cfg.get("language")
     clip_min_seconds = cfg.get("clip_min_seconds")
     clip_max_seconds = cfg.get("clip_max_seconds")
     mode = cfg.get("mode")
+    if publish and send_to_telegram:
+        raise ValueError("'publish' y 'send_to_telegram' no pueden ser True a la vez.")
     print(f"[process-video] configuración efectiva: {cfg}")
 
     video = download_video(url, clip_min_seconds, clip_max_seconds)
@@ -122,7 +131,16 @@ def process_video(
 
     published = []
     deferred = []
-    if publish:
+    if send_to_telegram:
+        if clips:
+            notified = notify_render(clips, source=path, caption=caption)
+            print(
+                f"[process-video] {len(clips)} clip(s) enviados a Telegram para "
+                f"aprobación (batch_id={notified.get('batch_id')})."
+            )
+        else:
+            print("[process-video] Nada que enviar a Telegram: no se renderizó ningún clip.")
+    elif publish:
         for clip in clips:
             try:
                 published.append(publish_clip(clip["path"], caption, mode))

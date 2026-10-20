@@ -127,6 +127,32 @@ services:
       - ./uploader:/app
       - ./videos:/data/videos
 
+  # --- Bot de Telegram: aprueba clips y programa la subida a TikTok ---
+  bot:
+    build: ./bot
+    restart: always
+    container_name: telegram_bot
+    ports:
+      - "8004:8004"
+    environment:
+      - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN}
+      - TELEGRAM_CHAT_ID=${TELEGRAM_CHAT_ID}
+      # Se usará en el paso 6 para crear el flow run programado.
+      - PREFECT_API_URL=http://prefect-server:4200/api
+      # Estado de aprobaciones (tandas, clips, hora programada).
+      - BOT_STATE_PATH=/app/state/approvals.json
+      # Separación entre subidas consecutivas de la cola.
+      - UPLOAD_INTERVAL_HOURS=${UPLOAD_INTERVAL_HOURS:-8}
+      - TZ=${TZ:-Europe/Madrid}
+    volumes:
+      - ./bot:/app
+      # Solo lee los mp4 para enviarlos por Telegram.
+      - ./videos:/data/videos:ro
+      - bot_state:/app/state
+    depends_on:
+      prefect-server:
+        condition: service_healthy
+
   # --- Prefect: orquestador principal (arranca por defecto) ---
   prefect-postgres:
     image: postgres:16
@@ -184,6 +210,7 @@ services:
       - TRANSCRIBER_URL=http://transcriber:8003
       - EDITOR_URL=http://editor:8001
       - UPLOADER_URL=http://uploader:8002
+      - BOT_URL=http://bot:8004
       # Estado persistente (publicaciones, pendientes, renders fallidos).
       - LEDGER_PATH=/app/state/ledger.json
       # Ventana de borradores de TikTok (5 en 24 h).
@@ -213,3 +240,4 @@ volumes:
   prefect_pgdata:
   prefect_worker_state:
   prefect_worker_home:
+  bot_state:

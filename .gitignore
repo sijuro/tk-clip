@@ -5,3 +5,4 @@ cache/
 __pycache__/
 cookies.txt
 .tiktok_token.json
+bot/state/

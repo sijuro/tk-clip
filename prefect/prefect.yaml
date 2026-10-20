@@ -57,3 +57,12 @@ deployments:
     work_pool:
       name: tk-clip-pool
     schedules: []
+
+  - name: upload-scheduled
+    description: >-
+      Sube a la bandeja de TikTok un clip aprobado a la hora programada. El bot
+      lo crea en estado SCHEDULED y avisa al bot al terminar.
+    entrypoint: flows/upload_scheduled.py:upload_scheduled
+    work_pool:
+      name: tk-clip-pool
+    schedules: []

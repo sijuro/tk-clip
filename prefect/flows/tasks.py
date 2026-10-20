@@ -89,6 +89,17 @@ def render_clip(input_path: str, start: float, end: float, sign: str | None = No
 
 
 @task(
+    name="notify-render",
+    retries=2,
+    retry_delay_seconds=10,
+    timeout_seconds=int(settings.NOTIFY_TIMEOUT),
+)
+def notify_render(clips: list[dict], source: str | None = None, caption: str = "") -> dict:
+    """Manda los clips renderizados al bot de Telegram para aprobarlos."""
+    return clients.notify_render(clips, source=source, caption=caption)
+
+
+@task(
     name="publish-clip",
     retries=3,
     retry_delay_seconds=exponential_backoff(backoff_factor=3),

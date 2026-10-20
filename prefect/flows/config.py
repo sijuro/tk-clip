@@ -25,6 +25,7 @@ ALLOWED_KEYS = {
     "clip_min_seconds",
     "clip_max_seconds",
     "mode",
+    "send_to_telegram",
 }
 
 

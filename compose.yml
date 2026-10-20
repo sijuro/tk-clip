@@ -1,8 +1,12 @@
 services:
+  # n8n queda como orquestador *opcional*, solo para pruebas de paridad.
+  # No arranca por defecto: docker compose --profile n8n up -d
+  # Prefect ya es el orquestador principal (arranca con `docker compose up -d`).
   n8n:
     image: n8nio/n8n:latest
     restart: always
     container_name: n8n_app
+    profiles: ["n8n"]
     ports:
       - "5678:5678"
     environment:
@@ -43,6 +47,9 @@ services:
       - HOME=/data/hf-cache
       - AUTOCROP_ENCODER=${AUTOCROP_ENCODER:-auto}
       - BOTTOM_SAFE_MARGIN=${BOTTOM_SAFE_MARGIN:-400}
+      # Distancia (px) del cartel al borde superior: un poco más abajo para que
+      # se lea de primeras sin quedar pegado arriba.
+      - SIGN_TOP_MARGIN=${SIGN_TOP_MARGIN:-160}
       - ZOOMOUT_MIN_SCALE=${ZOOMOUT_MIN_SCALE:-0.5}
       - BLUR_SIGMA=${BLUR_SIGMA:-20}
       # Seguimiento de cara de Autocrop: detección por fotograma + filtro alfa-beta
@@ -120,5 +127,89 @@ services:
       - ./uploader:/app
       - ./videos:/data/videos
 
+  # --- Prefect: orquestador principal (arranca por defecto) ---
+  prefect-postgres:
+    image: postgres:16
+    restart: always
+    container_name: prefect_postgres
+    environment:
+      - POSTGRES_USER=prefect
+      - POSTGRES_PASSWORD=${PREFECT_DB_PASSWORD:-prefect}
+      - POSTGRES_DB=prefect
+    volumes:
+      - prefect_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U prefect"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  prefect-server:
+    image: prefecthq/prefect:3-latest
+    restart: always
+    container_name: prefect_server
+    command: prefect server start --host 0.0.0.0
+    ports:
+      - "4200:4200"
+    environment:
+      - PREFECT_SERVER_DATABASE_CONNECTION_URL=postgresql+asyncpg://prefect:${PREFECT_DB_PASSWORD:-prefect}@prefect-postgres:5432/prefect
+      - PREFECT_SERVER_API_HOST=0.0.0.0
+      # URL que el navegador usa para llamar a la API. Relativa A PROPÓSITO: el
+      # navegador la resuelve contra el host desde el que cargó la UI, así que
+      # funciona igual con localhost, una IP, un dominio o un túnel (sin tocar nada).
+      # Si necesitas una absoluta (p. ej. UI y API en dominios distintos), define
+      # PREFECT_UI_API_URL en tu .env.
+      - PREFECT_UI_API_URL=${PREFECT_UI_API_URL:-/api}
+    depends_on:
+      prefect-postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://localhost:4200/api/health', timeout=2)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+
+  prefect-worker:
+    build: ./prefect
+    restart: always
+    container_name: prefect_worker
+    environment:
+      - PREFECT_API_URL=http://prefect-server:4200/api
+      - PREFECT_WORK_POOL=tk-clip-pool
+      # Persistir resultados: base de la caché de tasks (no repetir trabajo).
+      - PREFECT_RESULTS_PERSIST_BY_DEFAULT=true
+      # URLs internas de los servicios de cómputo.
+      - DOWNLOADER_URL=http://downloader:8000
+      - TRANSCRIBER_URL=http://transcriber:8003
+      - EDITOR_URL=http://editor:8001
+      - UPLOADER_URL=http://uploader:8002
+      # Estado persistente (publicaciones, pendientes, renders fallidos).
+      - LEDGER_PATH=/app/state/ledger.json
+      # Ventana de borradores de TikTok (5 en 24 h).
+      - MAX_INBOX_DRAFTS=${MAX_INBOX_DRAFTS:-5}
+      - INBOX_WINDOW_SECONDS=${INBOX_WINDOW_SECONDS:-86400}
+      # Directorio de ficheros de configuración por ejecución (YAML/JSON).
+      - CONFIG_DIR=/app/configs
+    volumes:
+      - ./prefect/queue:/app/queue
+      - ./prefect/configs:/app/configs
+      - prefect_worker_state:/app/state
+      - prefect_worker_home:/root/.prefect
+    depends_on:
+      prefect-server:
+        condition: service_healthy
+      downloader:
+        condition: service_started
+      transcriber:
+        condition: service_started
+      editor:
+        condition: service_started
+      uploader:
+        condition: service_started
+
 volumes:
   n8n_data:
+  prefect_pgdata:
+  prefect_worker_state:
+  prefect_worker_home:

@@ -88,7 +88,7 @@ SIGN_FONT_SCALE = float(os.getenv("SIGN_FONT_SCALE", "0.06"))
 SIGN_PAD = int(os.getenv("SIGN_PAD", "40"))
 SIGN_CORNER_RADIUS = int(os.getenv("SIGN_CORNER_RADIUS", "20"))
 SIGN_GAP = int(os.getenv("SIGN_GAP", "16"))
-SIGN_TOP_MARGIN = int(os.getenv("SIGN_TOP_MARGIN", "80"))
+SIGN_TOP_MARGIN = int(os.getenv("SIGN_TOP_MARGIN", "160"))
 SIGN_BOTTOM_MARGIN = int(os.getenv("SIGN_BOTTOM_MARGIN", "80"))
 SIGN_EDGE_MARGIN = int(os.getenv("SIGN_EDGE_MARGIN", "24"))
 
@@ -493,6 +493,34 @@ def detect_face_region(clip_path: str, target_width: int, target_height: int) ->
         cap.release()
 
 
+def _is_letterboxed(clip_path: str, margin: float = 0.06, threshold: float = 18.0) -> bool:
+    """Detecta si el clip tiene franjas negras arriba/abajo (salida LETTERBOX de
+    autocrop, cuando no hay cara/persona que encuadrar).
+
+    Mira el primer fotograma: si las bandas superior e inferior están (casi)
+    negras, asume letterbox. Se usa solo cuando no se detectó cara, para decidir
+    si rellenar esas franjas con el vídeo desenfocado en vez de dejarlas negras.
+    """
+    import cv2
+    cap = cv2.VideoCapture(clip_path)
+    if not cap.isOpened():
+        return False
+    try:
+        ok, frame = cap.read()
+        if not ok:
+            return False
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        h = gray.shape[0]
+        if h <= 0:
+            return False
+        band = max(1, int(h * margin))
+        top = float(gray[:band, :].mean())
+        bottom = float(gray[-band:, :].mean())
+        return top < threshold and bottom < threshold
+    finally:
+        cap.release()
+
+
 def _bottom_safe_margin(height: int) -> int:
     """Franja inferior reservada a la UI de TikTok, escalada a la altura del clip."""
     return int(round(BOTTOM_SAFE_MARGIN * height / BOTTOM_SAFE_REF_HEIGHT))
@@ -506,6 +534,18 @@ def _face_third(face_region: dict, height: int) -> str:
     if center < height * 2 / LAYOUT_THIRDS:
         return "middle"
     return "lower"
+
+
+def _face_in_middle(face_region: dict, height: int, scale: float) -> bool:
+    """True si la cara, tras el zoom-out (encogida y centrada), queda dentro del
+    segundo tercio de la pantalla, dejando el tercio superior libre para el cartel."""
+    offset = (height - height * scale) / 2.0
+    top = offset + face_region["top"] * scale
+    bottom = offset + face_region["bottom"] * scale
+    upper = height / LAYOUT_THIRDS
+    lower = height * 2 / LAYOUT_THIRDS
+    eps = 1.0  # tolerancia de redondeo
+    return top >= upper - eps and bottom <= lower + eps
 
 
 # Colocación de subtítulo y cartel según el tercio de la cara ("alejar del
@@ -628,24 +668,39 @@ def _compute_layout(face_region, sign_box_h, subtitle_line_height, min_scale=Non
     grande), reduce la escala del vídeo (zoom-out) hasta que ambos quepan sin
     invadir la franja inferior reservada a la UI de TikTok. `min_scale` acota el
     máximo zoom-out posible (p. ej. si el original no da más ancho para recortar).
+
+    Con cartel, la disposición es fija: cartel arriba (tercio superior) y subtítulo
+    abajo. Se hace zoom-out extra hasta que la cara quede dentro del segundo tercio,
+    de modo que el cartel tenga su hueco arriba y la cara quede centrada y más pequeña.
     """
     height = CLIP_HEIGHT
     safe_bottom = _bottom_safe_margin(height)
     floor = ZOOMOUT_MIN_SCALE if min_scale is None else max(ZOOMOUT_MIN_SCALE, min_scale)
 
     if face_region is None:
-        sub_y, sign_y, _ = _layout_at_scale(
-            None, sign_box_h, subtitle_line_height, 1.0, "none", safe_bottom
-        )
+        # Sin cara detectada no hay nada que encuadrar: sin zoom-out (scale=1.0).
+        # Con cartel se mantiene cartel arriba y subtítulo abajo, como cuando sí
+        # hay cara; el relleno desenfocado de las franjas del letterbox se decide
+        # en make_clip_endpoint (no aquí).
+        third = "middle" if sign_box_h is not None else "none"
         scale = 1.0
+        sub_y, sign_y, _ = _layout_at_scale(
+            None, sign_box_h, subtitle_line_height, scale, third, safe_bottom
+        )
     else:
         third = _face_third(face_region, height)
+        # Con cartel fijamos cartel arriba y subtítulo abajo, y encogemos/centramos
+        # la cara hasta el segundo tercio para que no invada el tercio del cartel.
+        force_middle = sign_box_h is not None
+        if force_middle:
+            third = "middle"
         scale = 1.0
         while True:
             sub_y, sign_y, valid = _layout_at_scale(
                 face_region, sign_box_h, subtitle_line_height, scale, third, safe_bottom
             )
-            if valid or scale <= floor + 1e-9:
+            face_ok = (not force_middle) or _face_in_middle(face_region, height, scale)
+            if (valid and face_ok) or scale <= floor + 1e-9:
                 break
             scale = max(floor, round(scale - ZOOMOUT_STEP, 4))
         if not valid:
@@ -853,9 +908,31 @@ def _composite_filter(scale: float) -> str:
     )
 
 
+def _letterbox_blur_filter() -> str:
+    """Fondo desenfocado + vídeo a ancho completo (letterbox), SIN zoom-out.
+
+    Se usa cuando no hay cara que encuadrar y el clip llega con franjas negras
+    (salida LETTERBOX de autocrop): se reconstruye el contenido a ancho completo
+    y se rellenan las franjas con una copia desenfocada del propio vídeo, en vez
+    de dejarlas negras. El contenido queda a su tamaño natural, centrado.
+    """
+    width, height = CLIP_WIDTH, CLIP_HEIGHT
+    return (
+        f"[0:v]split=2[bg][fg];"
+        f"[bg]scale={width}:{height}:force_original_aspect_ratio=increase,"
+        f"crop={width}:{height},gblur=sigma={BLUR_SIGMA:g}[bgb];"
+        f"[fg]scale={width}:{height}:force_original_aspect_ratio=decrease:force_divisible_by=2[fgs];"
+        f"[bgb][fgs]overlay=(W-w)/2:(H-h)/2[canvas]"
+    )
+
+
 def burn_subtitles(clip_path: str, ass_path: str | None, out_path: str, sign: str | None = None,
-                   sign_box_top: float | None = None, scale: float = 1.0):
-    parts = [_composite_filter(scale)]
+                   sign_box_top: float | None = None, scale: float = 1.0,
+                   blur_letterbox: bool = False):
+    if blur_letterbox:
+        parts = [_letterbox_blur_filter()]
+    else:
+        parts = [_composite_filter(scale)]
     last = "canvas"
 
     if ass_path:
@@ -963,16 +1040,27 @@ def make_clip_endpoint(req: MakeClipRequest):
 
             if words or sign_text:
                 ass_path = os.path.join(clips_dir, f"{clip_id}.ass") if words else None
-                face_region = detect_face_region(vertical_path, CLIP_WIDTH, CLIP_HEIGHT)
                 subtitle_line_height = _subtitle_line_height(_subtitle_fontsize(CLIP_WIDTH))
                 sign_box_h = _sign_metrics(sign_text)["box_h"] if sign_text else None
+
+                seg_meta = probe(segment_path)
+                seg_w, seg_h = seg_meta.get("width"), seg_meta.get("height")
+
+                # Detectar letterbox (franjas negras) ANTES de la cara: si autocrop
+                # no encontró persona, el clip llega con franjas negras y hay que
+                # rellenarlas con blur, aunque Haar detecte una cara suelta en el
+                # contenido (en ese caso se ignora).
+                is_letterbox = bool(seg_w and seg_h) and _is_letterboxed(vertical_path)
+
+                if is_letterbox:
+                    face_region = None
+                else:
+                    face_region = detect_face_region(vertical_path, CLIP_WIDTH, CLIP_HEIGHT)
 
                 # El zoom-out se hace recortando MÁS ANCHO del vídeo original (nunca
                 # escalando): el recorte no puede ser más ancho que el fotograma,
                 # lo que fija la escala mínima alcanzable.
                 min_scale = None
-                seg_meta = probe(segment_path)
-                seg_w, seg_h = seg_meta.get("width"), seg_meta.get("height")
                 if seg_w and seg_h:
                     # Un recorte de relación 9:(16*escala) no puede ser más ancho que
                     # el fotograma original; margen del 1% para evitar desbordes de
@@ -984,7 +1072,12 @@ def make_clip_endpoint(req: MakeClipRequest):
                 )
 
                 burn_path = vertical_path
-                if scale < 0.999 and seg_w and seg_h:
+                blur_letterbox = False
+                if is_letterbox:
+                    # Franjas negras: rellenarlas con el vídeo desenfocado, sin zoom.
+                    blur_letterbox = True
+                    burn_path = segment_path
+                elif scale < 0.999 and seg_w and seg_h:
                     # Reencuadre más ancho en lugar de escalar: p. ej. escala 0.8 ->
                     # ratio 9000:12800 (más ancho que 9:16), que al ajustarse a 1080
                     # de ancho deja el alto justo para subtítulo y cartel.
@@ -993,18 +1086,36 @@ def make_clip_endpoint(req: MakeClipRequest):
                     autocrop(segment_path, wide_path, ratio=ratio)
                     burn_path = wide_path
 
+                if blur_letterbox and sign_box_top is not None and sign_box_h and seg_w and seg_h:
+                    # Con franja superior (letterbox), centrar el cartel en ella,
+                    # respetando siempre el margen superior.
+                    content_h = CLIP_WIDTH * (seg_h / seg_w)
+                    top_bar_h = (CLIP_HEIGHT - content_h) / 2.0
+                    if top_bar_h > 0:
+                        sign_box_top = max(float(SIGN_TOP_MARGIN), (top_bar_h - sign_box_h) / 2.0)
+                        logger.info(
+                            "Cartel centrado en la franja superior: top=%.0f (franja %.0fpx)",
+                            sign_box_top, top_bar_h,
+                        )
+
                 if face_region:
                     logger.info(
                         "Cara detectada: top=%s bottom=%s -> subtítulo margin_v=%s, cartel top=%s, zoom=%.2f",
                         face_region.get("top"), face_region.get("bottom"), margin_v,
                         None if sign_box_top is None else round(sign_box_top, 1), scale,
                     )
+                elif blur_letterbox:
+                    logger.info(
+                        "Letterbox (franjas negras) -> fondo desenfocado (sin zoom), cartel top=%s",
+                        None if sign_box_top is None else round(sign_box_top, 1),
+                    )
                 if words:
                     with open(ass_path, "w", encoding="utf-8") as handle:
                         handle.write(build_karaoke_ass(words, req.start, CLIP_WIDTH, CLIP_HEIGHT, margin_v))
                 try:
                     burn_subtitles(burn_path, ass_path, final_path, sign=sign_text,
-                                   sign_box_top=sign_box_top, scale=scale)
+                                   sign_box_top=sign_box_top, scale=scale,
+                                   blur_letterbox=blur_letterbox)
                 finally:
                     if ass_path and not KEEP_INTERMEDIATES and os.path.exists(ass_path):
                         os.remove(ass_path)

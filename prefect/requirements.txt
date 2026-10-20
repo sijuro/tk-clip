@@ -1,0 +1,4 @@
+# Prefect ya viene instalado en la imagen base (prefecthq/prefect:3-latest).
+# Fijamos las dependencias que usan los flows.
+httpx>=0.27
+pydantic>=2

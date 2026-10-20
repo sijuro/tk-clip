@@ -1,0 +1,18 @@
+# Configuración por defecto del deployment `process-video`.
+#
+# Es la que usa el botón "Run" de la web (el deployment define
+# `parameters: {config_path: default.yml}`). Se lee AL EJECUTAR, así que puedes
+# editarla y volver a pulsar Run sin re-desplegar ni reconstruir nada.
+#
+# PON AQUÍ TU URL (o pásala en la pestaña Custom, que tiene prioridad sobre esto):
+url: "https://www.youtube.com/watch?v=RGSuq8a6XOw"
+#
+# Claves admitidas: url, publish, caption, language, clip_min_seconds,
+# clip_max_seconds, mode. Lo que pases con --param / en la web gana sobre esto.
+
+clip_min_seconds: 10
+clip_max_seconds: 50
+publish: false
+caption: ""
+# language: es
+# mode: inbox

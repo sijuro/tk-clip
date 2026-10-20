@@ -1,0 +1,3 @@
+# Una URL de vídeo por línea. Las líneas que empiezan por # se ignoran.
+# Copia este fichero a pending.txt y añade tus URLs.
+# https://www.youtube.com/watch?v=XXXXXXXXXXX

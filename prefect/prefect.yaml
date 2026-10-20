@@ -1,0 +1,59 @@
+# Definición de deployments de tk-clip.
+# El worker corre los flows desde el propio sistema de ficheros de la imagen
+# (sin build/push), por eso no hay bloques `build` ni `push`.
+#
+# NADA está programado: todos los deployments se lanzan a mano. Si algún día
+# quieres automatizar alguno, descomenta su bloque `schedules` (ejemplos abajo)
+# y re-despliega con `prefect deploy --all --prefect-file /app/prefect.yaml`.
+name: tk-clip
+prefect-version: "3"
+
+deployments:
+  - name: process-video
+    description: >-
+      Descarga un vídeo, lo transcribe, planifica los cortes con DeepSeek,
+      renderiza cada clip y opcionalmente lo publica en TikTok.
+    entrypoint: flows/process_video.py:process_video
+    work_pool:
+      name: tk-clip-pool
+    # Valor por defecto del botón "Run" en la web: coge este fichero de
+    # prefect/configs/. Edítalo y pulsa Run (se lee al ejecutar, sin re-desplegar).
+    # En la pestaña "Custom" puedes sobreescribir config_path y cualquier ajuste.
+    parameters:
+      config_path: default.yml
+    schedules: []
+
+  - name: process-queue
+    description: >-
+      Procesa la cola de URLs pendientes (prefect/queue/pending.txt). Las URLs
+      que fallan se conservan para el siguiente lanzamiento.
+    entrypoint: flows/queue.py:process_queue
+    work_pool:
+      name: tk-clip-pool
+    # Para automatizarlo, cambia `schedules: []` por:
+    #   schedules:
+    #     - cron: "*/15 * * * *"
+    #       timezone: Europe/Madrid
+    schedules: []
+
+  - name: publish-pending
+    description: >-
+      Publica los clips que quedaron pendientes por la ventana de borradores
+      de TikTok (5 en 24 h).
+    entrypoint: flows/publish_pending.py:publish_pending
+    work_pool:
+      name: tk-clip-pool
+    # Para automatizarlo, cambia `schedules: []` por:
+    #   schedules:
+    #     - cron: "0 * * * *"
+    #       timezone: Europe/Madrid
+    schedules: []
+
+  - name: retry-failed
+    description: >-
+      Reintenta renderizar los clips que fallaron. Manual: se lanza cuando
+      interesa, no está programado.
+    entrypoint: flows/retry_failed.py:retry_failed
+    work_pool:
+      name: tk-clip-pool
+    schedules: []

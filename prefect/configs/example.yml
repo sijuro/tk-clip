@@ -1,0 +1,23 @@
+# Ejemplo de configuración por ejecución.
+#
+# Lánzalo así:
+#   docker compose exec prefect-worker \
+#     prefect deployment run 'process-video/process-video' \
+#     --param config_path=example.yml
+#
+# La ruta puede ser absoluta o relativa a CONFIG_DIR (/app/configs, que en el
+# host es ./prefect/configs). Lo que pases con --param tiene prioridad sobre
+# este fichero.
+#
+# Claves admitidas: url, publish, caption, language, clip_min_seconds,
+# clip_max_seconds, mode.
+#
+# Copia este fichero y crea uno por trabajo; así puedes lanzar ejecuciones en
+# paralelo con duraciones distintas.
+
+clip_min_seconds: 45
+clip_max_seconds: 90
+publish: false
+caption: "mi clip de prueba"
+# language: es
+# mode: inbox

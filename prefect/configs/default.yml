@@ -8,11 +8,16 @@
 url: "https://www.youtube.com/watch?v=RGSuq8a6XOw"
 #
 # Claves admitidas: url, publish, caption, language, clip_min_seconds,
-# clip_max_seconds, mode, send_to_telegram. Lo que pases con --param / en la web
-# gana sobre esto.
+# clip_max_seconds, minutes_per_cut, extra_rules, mentions, hashtags, mode,
+# send_to_telegram. Lo que pases con --param / en la web gana sobre esto.
 #
 # send_to_telegram: true manda los clips renderizados al bot de Telegram para
 # aprobarlos (no publica). Es incompatible con publish: true.
+#
+# minutes_per_cut: 5  # 1 corte cada 5 minutos de vídeo
+# extra_rules: "prioriza momentos polémicos y títulos directos"
+# mentions: "@cuenta1 @cuenta2"
+# hashtags: "#politica #entrevista"
 
 clip_min_seconds: 10
 clip_max_seconds: 50

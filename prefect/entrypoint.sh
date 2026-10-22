@@ -47,8 +47,8 @@ create_gcl() {
 create_gcl editor-9x16 1
 # 1 modelo Whisper en memoria (CPU).
 create_gcl whisper 1
-# DeepSeek: 2 llamadas concurrentes a plan-cuts.
-create_gcl deepseek 2
+# DeepSeek: una llamada a plan-cuts a la vez (la generación es secuencial).
+create_gcl deepseek 1
 # Descargas simultáneas (evitar throttling de YouTube).
 create_gcl downloader 2
 # La API de TikTok publica de una en una.

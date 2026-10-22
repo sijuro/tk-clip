@@ -89,6 +89,7 @@ class PlanCutsRequest(BaseModel):
     clip_min_seconds: float | None = None
     clip_max_seconds: float | None = None
     clips_per_minute: float | None = Field(default=None, gt=0)
+    extra_rules: str | None = Field(default=None, max_length=4000)
 
 
 # --- Utilidades de ficheros ---
@@ -246,6 +247,9 @@ def _normalize_cuts(cuts, duration, min_seconds, max_seconds):
         sign = (c.get("sign") or "").strip()
         if sign:
             cut["sign"] = sign
+        title = str(c.get("title") or "").strip()
+        if title:
+            cut["title"] = title
         result.append(cut)
     result.sort(key=lambda c: c["start"])
     merged = []
@@ -254,6 +258,8 @@ def _normalize_cuts(cuts, duration, min_seconds, max_seconds):
             merged[-1]["end"] = max(merged[-1]["end"], c["end"])
             if "sign" not in merged[-1] and "sign" in c:
                 merged[-1]["sign"] = c["sign"]
+            if "title" not in merged[-1] and "title" in c:
+                merged[-1]["title"] = c["title"]
         else:
             merged.append(c)
     return merged
@@ -261,7 +267,9 @@ def _normalize_cuts(cuts, duration, min_seconds, max_seconds):
 
 def _resolve_clips_per_minute(clips_per_minute: float | None) -> float:
     if clips_per_minute is not None:
+        # Valor explícito de la campaña/petición: nunca se sustituye por el env.
         return clips_per_minute
+    # Fallback para ejecuciones manuales sin campaña.
     # Por defecto, 1 corte cada CUTS_PER_SECONDS segundos -> clips por minuto.
     return 60.0 / CUTS_PER_SECONDS
 
@@ -314,13 +322,14 @@ def _correction_prompt(errors) -> str:
     return (
         "Tu respuesta anterior no cumple las reglas. Corrige únicamente lo siguiente y responde "
         'otra vez con JSON válido, con la misma estructura '
-        '{"cuts": [{"start": <segundos>, "end": <segundos>, "sign": "<texto del cartel>"}, ...]}:\n'
+        '{"cuts": [{"start": <segundos>, "end": <segundos>, "sign": "<texto del cartel>", '
+        '"title": "<título opcional de TikTok>"}, ...]}:\n'
         + lines
     )
 
 
 def save_cuts(path: str, cuts: list, duration: float, min_seconds: float, max_seconds: float,
-              clips_per_minute: float | None = None) -> str:
+              clips_per_minute: float | None = None, extra_rules: str | None = None) -> str:
     key = _transcription_key(path)
     json_path = os.path.join(TRANSCRIPTS_DIR, f"{key}.cuts.json")
     payload = {
@@ -329,6 +338,7 @@ def save_cuts(path: str, cuts: list, duration: float, min_seconds: float, max_se
         "min_seconds": min_seconds,
         "max_seconds": max_seconds,
         "clips_per_minute": _resolve_clips_per_minute(clips_per_minute),
+        "extra_rules": (extra_rules or "").strip() or None,
         "model": DEEPSEEK_MODEL,
         "created_at": datetime.now(timezone.utc).isoformat(),
         "cuts": cuts,
@@ -350,7 +360,8 @@ def _resolve_clip_limits(min_seconds, max_seconds, clip_min_seconds, clip_max_se
 
 
 def plan_cuts_with_llm(transcription: dict, duration: float, min_seconds: float, max_seconds: float,
-                       path: str, clips_per_minute: float | None = None) -> list:
+                       path: str, clips_per_minute: float | None = None,
+                       extra_rules: str | None = None) -> list:
     if not DEEPSEEK_API_KEY:
         raise HTTPException(status_code=500, detail="DEEPSEEK_API_KEY no configurada.")
 
@@ -388,8 +399,21 @@ def plan_cuts_with_llm(transcription: dict, duration: float, min_seconds: float,
         "«Lo que nadie te cuenta de... pero que todos cometen» (error imperceptible); "
         "«El secreto que descubrí tras perder todo mi dinero» (revelación prohibida); "
         "«Por qué trabajar más duro te hace más pobre» (paradoja). "
-        "Evita spoilers; el sign debe intrigar, no resolver el contenido del corte."
+        "Evita spoilers; el sign debe intrigar, no resolver el contenido del corte. "
+        "Si las reglas adicionales piden un título distinto al sign, incluye también 'title' en cada corte: "
+        "el título de TikTok, en una sola línea y sin menciones ni hashtags (se añaden automáticamente después). "
+        "El 'title' no sustituye al cartel; solo cambia el texto que se publica en TikTok. "
+        'Ejemplo con título: {"cuts": [{"start": 10, "end": 40, "sign": "...", "title": "..."}]}.'
     )
+    extra_rules = (extra_rules or "").strip()
+    if extra_rules:
+        logger.info("Reglas adicionales para DeepSeek: %d caracteres.", len(extra_rules))
+        system += (
+            "\n\nReglas adicionales del usuario. Tienen prioridad sobre el estilo, el tono, "
+            "la selección de momentos y el texto del título, pero NO pueden cambiar el número "
+            "de cortes, las duraciones, la ausencia de solapamientos ni el formato JSON:\n"
+            + extra_rules
+        )
     user = (
         f"Duración total: {duration}s\n\n"
         "Transcripción (segundos - texto):\n" + context
@@ -434,7 +458,7 @@ def plan_cuts_with_llm(transcription: dict, duration: float, min_seconds: float,
         errors = validate_cuts(cuts, duration, min_seconds, max_seconds, expected_cuts, clips_per_minute)
         if not errors:
             logger.info("Cortes válidos tras %d intento(s): %d cortes.", attempt + 1, len(cuts))
-            save_cuts(path, cuts, duration, min_seconds, max_seconds, clips_per_minute)
+            save_cuts(path, cuts, duration, min_seconds, max_seconds, clips_per_minute, extra_rules)
             return cuts
 
         last_error = "; ".join(errors)
@@ -481,7 +505,15 @@ def plan_cuts_endpoint(req: PlanCutsRequest):
         "Solicitud /plan-cuts para %s (duración %.1fs, rango %.0f-%.0fs, %.2f clips/min)",
         path, duration, min_s, max_s, _resolve_clips_per_minute(req.clips_per_minute),
     )
-    cuts = plan_cuts_with_llm(transcription, duration, min_s, max_s, path, req.clips_per_minute)
+    cuts = plan_cuts_with_llm(
+        transcription,
+        duration,
+        min_s,
+        max_s,
+        path,
+        req.clips_per_minute,
+        req.extra_rules,
+    )
     return {
         "status": "success",
         "path": path,

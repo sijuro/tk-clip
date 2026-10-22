@@ -7,6 +7,7 @@ Cubren la orquestación sin arrancar nada:
 - `test_clients.py` — endpoint y payload correctos de cada cliente (mock de httpx con `respx`).
 - `test_tasks.py` — políticas declaradas (reintentos, timeouts, caché, `retry_condition_fn`), cuerpo de las tasks y guard de borradores.
 - `test_process_video.py` — orden download → transcribe → plan → render(por corte) → publish, tolerancia a un clip fallido y registro en el ledger.
+- `test_titles.py` — composición del título de TikTok (sign + menciones + hashtags).
 - `test_ledger.py` — ventana de borradores, pendientes y renders fallidos.
 - `test_compare.py` — reglas del comparador de manifiestos.
 

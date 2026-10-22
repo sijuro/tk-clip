@@ -84,6 +84,8 @@ services:
       - DEEPSEEK_BASE_URL=${DEEPSEEK_BASE_URL:-https://api.deepseek.com}
       - CLIP_MIN_SECONDS=${CLIP_MIN_SECONDS:-30}
       - CLIP_MAX_SECONDS=${CLIP_MAX_SECONDS:-60}
+      # Solo se usa si la petición no trae clips_per_minute. Las campañas de la
+      # web siempre lo envían y tienen prioridad.
       - CUTS_PER_SECONDS=${CUTS_PER_SECONDS:-300}
       - MIN_CUTS=${MIN_CUTS:-1}
       - MAX_ATTEMPTS=${MAX_ATTEMPTS:-3}
@@ -143,6 +145,9 @@ services:
       - BOT_STATE_PATH=/app/state/approvals.json
       # Separación entre subidas consecutivas de la cola.
       - UPLOAD_INTERVAL_HOURS=${UPLOAD_INTERVAL_HOURS:-8}
+      # Control es ahora la fuente de verdad: el bot le manda decisiones.
+      - CONTROL_URL=http://control:8005
+      - CONTROL_TOKEN=${CONTROL_TOKEN:-change-me}
       - TZ=${TZ:-Europe/Madrid}
     volumes:
       - ./bot:/app
@@ -152,6 +157,63 @@ services:
     depends_on:
       prefect-server:
         condition: service_healthy
+
+  # --- Frontend de campañas: React + Vite ---
+  frontend:
+    build: ./frontend
+    restart: always
+    container_name: tkclip_frontend
+    # Si el volumen de node_modules está vacío (primer arranque o volumen
+    # recreado), instala dependencias; si no, arranca directamente.
+    command: sh -c "[ -x node_modules/.bin/vite ] || npm ci; npm run dev -- --host 0.0.0.0"
+    ports:
+      - "5173:5173"
+    environment:
+      - TZ=${TZ:-Europe/Madrid}
+      # Vite proxya /api hacia control; el navegador solo habla con :5173.
+      - VITE_PROXY_TARGET=http://control:8005
+    volumes:
+      # El código se monta desde el host: los cambios se aplican con un
+      # restart (o HMR), sin reconstruir la imagen.
+      - ./frontend:/app
+      # node_modules vive en un volumen para no usar los del host ni machacar
+      # los que trae la imagen. Se inicializa desde la imagen la primera vez.
+      - frontend_node_modules:/app/node_modules
+    depends_on:
+      control:
+        condition: service_healthy
+
+  # --- Control: fuente de verdad de campañas, vídeos, clips y agenda ---
+  control:
+    build: ./control
+    restart: always
+    container_name: tkclip_control
+    ports:
+      - "8005:8005"
+    environment:
+      - PREFECT_API_URL=http://prefect-server:4200/api
+      - BOT_URL=http://bot:8004
+      - CONTROL_TOKEN=${CONTROL_TOKEN:-change-me}
+      - DATABASE_URL=sqlite:////app/state/control.db
+      - VIDEO_DIR=/data/videos
+      - PIPELINE_DISPATCH_SECONDS=${PIPELINE_DISPATCH_SECONDS:-15}
+      - TZ=${TZ:-Europe/Madrid}
+    volumes:
+      - ./control:/app
+      # Control reproduce y limpia clips/vídeos del almacenamiento.
+      - ./videos:/data/videos
+      - control_state:/app/state
+    depends_on:
+      prefect-server:
+        condition: service_healthy
+      bot:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://localhost:8005/api/health', timeout=2)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
 
   # --- Prefect: orquestador principal (arranca por defecto) ---
   prefect-postgres:
@@ -211,6 +273,9 @@ services:
       - EDITOR_URL=http://editor:8001
       - UPLOADER_URL=http://uploader:8002
       - BOT_URL=http://bot:8004
+      # Control: estado de campañas, vídeos y clips.
+      - CONTROL_URL=http://control:8005
+      - CONTROL_TOKEN=${CONTROL_TOKEN:-change-me}
       # Estado persistente (publicaciones, pendientes, renders fallidos).
       - LEDGER_PATH=/app/state/ledger.json
       # Ventana de borradores de TikTok (5 en 24 h).
@@ -234,6 +299,8 @@ services:
         condition: service_started
       uploader:
         condition: service_started
+      control:
+        condition: service_started
 
 volumes:
   n8n_data:
@@ -241,3 +308,5 @@ volumes:
   prefect_worker_state:
   prefect_worker_home:
   bot_state:
+  control_state:
+  frontend_node_modules:

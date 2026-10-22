@@ -15,6 +15,8 @@ class Cut(_Base):
     start: float
     end: float
     sign: str | None = None
+    # Título de TikTok propuesto por DeepSeek (solo si hay reglas adicionales).
+    title: str | None = None
 
 
 class DownloadedVideo(_Base):

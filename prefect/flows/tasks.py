@@ -71,9 +71,21 @@ def transcribe_video(path: str, language: str | None = None) -> dict:
     timeout_seconds=int(settings.PLAN_TIMEOUT),
     cache_policy=INPUTS,
 )
-def plan_cuts(path: str, clip_min_seconds: float, clip_max_seconds: float) -> dict:
+def plan_cuts(
+    path: str,
+    clip_min_seconds: float,
+    clip_max_seconds: float,
+    clips_per_minute: float | None = None,
+    extra_rules: str = "",
+) -> dict:
     with concurrency("deepseek", occupy=1):
-        return clients.plan_cuts(path, clip_min_seconds, clip_max_seconds)
+        return clients.plan_cuts(
+            path,
+            clip_min_seconds,
+            clip_max_seconds,
+            clips_per_minute,
+            extra_rules,
+        )
 
 
 @task(
@@ -95,8 +107,27 @@ def render_clip(input_path: str, start: float, end: float, sign: str | None = No
     timeout_seconds=int(settings.NOTIFY_TIMEOUT),
 )
 def notify_render(clips: list[dict], source: str | None = None, caption: str = "") -> dict:
-    """Manda los clips renderizados al bot de Telegram para aprobarlos."""
+    """Manda los clips renderizados al bot de Telegram (modo legacy)."""
     return clients.notify_render(clips, source=source, caption=caption)
+
+
+@task(
+    name="report-render",
+    retries=3,
+    retry_delay_seconds=[10, 30, 60],
+    timeout_seconds=int(settings.CONTROL_TIMEOUT),
+)
+def report_render(
+    video_id: str,
+    clips: list[dict],
+    failed: list[dict],
+    complete: bool = True,
+    source_path: str | None = None,
+) -> dict:
+    """Guarda clips en control; con `complete=False` el render sigue en curso."""
+    return clients.report_clips(
+        video_id, clips, failed, complete=complete, source_path=source_path
+    )
 
 
 @task(

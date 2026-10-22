@@ -24,6 +24,11 @@ ALLOWED_KEYS = {
     "language",
     "clip_min_seconds",
     "clip_max_seconds",
+    "minutes_per_cut",
+    "clips_per_minute",
+    "extra_rules",
+    "mentions",
+    "hashtags",
     "mode",
     "send_to_telegram",
 }

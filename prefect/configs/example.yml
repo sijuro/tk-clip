@@ -10,7 +10,7 @@
 # este fichero.
 #
 # Claves admitidas: url, publish, caption, language, clip_min_seconds,
-# clip_max_seconds, mode.
+# clip_max_seconds, minutes_per_cut, extra_rules, mentions, hashtags, mode.
 #
 # Copia este fichero y crea uno por trabajo; así puedes lanzar ejecuciones en
 # paralelo con duraciones distintas.

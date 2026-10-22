@@ -14,31 +14,96 @@ La orquestación la hace **Prefect** (antes n8n).
 | `transcriber` | 8003 | `POST /transcribe` (Whisper) y `POST /plan-cuts` (DeepSeek elige los cortes) |
 | `editor` | 8001 | `POST /make-clip` — autocrop 9:16 + subtítulos karaoke + cartel |
 | `uploader` | 8002 | `POST /upload` — publica en TikTok (inbox/direct) |
-| `bot` | 8004 | Bot de Telegram: lanza el pipeline, aprueba clips y programa subidas |
+| `bot` | 8004 | Bot de Telegram: avisos y aprobación de clips (sin estado propio) |
+| `control` | 8005 | API + SQLite: campañas, vídeos, clips y agenda (fuente de verdad) |
+| `frontend` | 5173 | Web de campañas (React + Vite; proxya `/api` a `control`) |
 | `prefect-server` | 4200 | API + UI de Prefect |
 | `prefect-worker` | — | Ejecuta los flows |
 
 Todos comparten el volumen `./videos` (`/data/videos`) para las transcripciones
 (`videos/transcripts/`) y los clips (`videos/clips/<id>/`).
 
-## Bot de Telegram (flujo completo)
+## Bot de Telegram (avisos y aprobación)
 
-El servicio `bot` (puerto 8004, estado en el volumen `bot_state`) permite hacer
-todo desde Telegram:
+El servicio `bot` ya no guarda estado ni programa subidas: `control` es la
+fuente de verdad y el bot es el canal de Telegram.
 
-1. `/nuevo` pide **URL**, **duración min-max** (p. ej. `30-60`) y **título**, y
-   lanza `process-video` con `send_to_telegram=true`.
-2. Al terminar el render, manda **cada clip con sus botones** `Aprobar`/`Rechazar`.
-3. Los aprobados entran en una **cola**: si está vacía te pregunta la hora del
-   primero; los siguientes se programan cada `UPLOAD_INTERVAL_HOURS` (8 h por
-   defecto).
+1. `process-video` avisa a `control` **en cuanto termina cada clip** y `control`
+   manda ese clip al bot.
+2. El bot envía **cada clip con sus botones** `Aprobar`/`Rechazar`; al pulsar,
+   llama a `control`, que programa la subida según las reglas de la campaña.
+3. Si apruebas desde la web, `control` edita el mensaje de Telegram para que
+   quede alineado.
 4. A su hora, el deployment `upload-scheduled` sube el clip a la **bandeja de
-   TikTok** (`inbox`) y el bot te avisa para que lo publiques a mano.
-5. Cuando la cola queda vacía, el bot te propone **generar otro vídeo**.
+   TikTok** (`inbox`) y `control` te avisa por Telegram.
+5. Si la ventana de TikTok se llena, el clip queda `blocked` y se reintenta con
+   `publish-pending`.
 
-Comandos: `/nuevo`, `/programar`, `/start`, `/cancelar`.
+Telegram queda limitado a **aprobar/rechazar clips** y a **avisar de clips
+subidos**. La subida inmediata y el procesado manual de la cola se hacen desde la
+web.
 
-Variables: `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, `UPLOAD_INTERVAL_HOURS`.
+Comandos: `/start`, `/id`, `/cancelar`. Las campañas se lanzan solo desde la web.
+
+Variables: `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, `UPLOAD_INTERVAL_HOURS`,
+`CONTROL_URL`, `CONTROL_TOKEN`.
+
+## Frontend de campañas
+
+La web de campañas (React + Vite) lee y escribe en `control`: campañas con sus
+reglas, vídeos con el estado del pipeline, clips con aprobación/rechazo y
+reprogramación, subida inmediata (`Subir ahora`) y agenda global de subidas.
+
+```bash
+docker compose up -d --build
+```
+
+El frontend monta `./frontend` como volumen, así que para cambios de código basta
+con `docker compose restart frontend` (sin `--build`).
+
+Abre <http://localhost:5173> (o `http://IP_DEL_SERVIDOR:5173` desde el móvil).
+La API de `control` queda en <http://localhost:8005> y su estado en el volumen
+`control_state` (`/app/state/control.db`).
+
+Cada campaña define **minutos por corte**, reglas adicionales para DeepSeek y
+el sufijo del título de TikTok (menciones y hashtags). El título final de cada
+clip es `sign + menciones + hashtags`; DeepSeek puede cambiar el cuerpo del
+título desde las reglas adicionales, pero nunca el número ni la duración de los
+cortes. En modo `inbox`, la API de TikTok ignora el título: se muestra en la web
+y en Telegram para copiarlo al publicar el borrador en la app.
+
+Detalles y comprobaciones: [`frontend/README.md`](frontend/README.md). El plan
+completo (campañas, reglas, agenda y conexión con Prefect) está en
+[`docs/plan-web-campanas.md`](docs/plan-web-campanas.md).
+
+## Cola de vídeos y generación secuencial
+
+- Al crear una campaña con varios vídeos, solo se lanza el primero. Los demás
+  quedan en estado `queued` esperando su turno.
+- El siguiente vídeo de la campaña se lanza cuando al vídeo actual le queda
+  **1 clip pendiente o menos** (por ejemplo, al subir el penúltimo).
+- Si un vídeo falla, se deja pasar al siguiente para no bloquear la campaña.
+- Globalmente solo puede haber **una generación a la vez** (descarga,
+  transcripción, cortes y render). Los vídeos de otras campañas esperan turno.
+  Esto se controla en `control` y se refuerza con los límites de Prefect
+  (`whisper=1`, `deepseek=1`, `editor-9x16=1`).
+- El dispatcher se ejecuta al crear/añadir vídeos, al terminar un render, al
+  subir/rechazar clips y cada `PIPELINE_DISPATCH_SECONDS` (15 s por defecto).
+- Además del arranque automático, puedes lanzar la cola a mano desde la web:
+  - botón «Procesar cola» en el resumen y en el detalle de campaña,
+  - «Procesar ahora» en cada vídeo que espera turno.
+  El lanzamiento manual se salta el orden de la campaña, pero nunca el límite
+  global de una generación simultánea.
+
+## Limpieza de almacenamiento
+
+- Al **rechazar** un clip se borra su mp4.
+- Al **subir** un clip correctamente también se borra su mp4 local.
+- Cuando todos los clips de un vídeo están **aprobados o rechazados**, se borra
+  el vídeo original descargado y su transcripción (`.json` y `.cuts.json`).
+  No hay que esperar a que se suban: el fuente ya no se necesita para renderizar.
+- Los clips `blocked`, `upload_failed`, `rendered` o programados conservan sus
+  ficheros para poder reintentar la subida o revisarlos.
 
 ## Arranque
 
@@ -86,16 +151,19 @@ docker compose exec prefect-worker prefect deployment run 'retry-failed/retry-fa
 
 Los ajustes de `process-video` se pueden pasar sueltos **o en un fichero**
 YAML/JSON. Esto es lo que permite que dos ejecuciones en paralelo usen valores
-distintos de `clip_min`/`clip_max`: las variables de entorno del worker son
-globales al contenedor y no lo permiten.
+distintos de `clip_min`/`clip_max`/`minutes_per_cut`: las variables de entorno
+del worker son globales al contenedor y no lo permiten.
 
 | Parámetro | Por defecto | Qué es |
 | --- | --- | --- |
 | `url` | — (o en el fichero) | URL del vídeo |
 | `publish` | `false` | Publicar cada clip en TikTok |
-| `caption` | `""` | Texto al publicar |
+| `caption` | `""` | Título de TikTok (en campañas se compone con sign + menciones + hashtags) |
 | `language` | autodetecta | Idioma para Whisper |
 | `clip_min_seconds` / `clip_max_seconds` | los del downloader | Duración mín./máx. de cada corte |
+| `minutes_per_cut` | `5` | Minutos de vídeo por corte (5 = 1 corte cada 5 min) |
+| `extra_rules` | `""` | Reglas adicionales para DeepSeek |
+| `mentions` / `hashtags` | `""` | Sufijo del título de TikTok |
 | `mode` | `inbox` | `inbox` (borrador) o `direct` |
 | `config_path` | — | Fichero YAML/JSON con estos ajustes |
 
@@ -109,6 +177,10 @@ Fichero `prefect/configs/mi-trabajo.yml`:
 url: https://www.youtube.com/watch?v=XXXXXXXXXXX
 clip_min_seconds: 45
 clip_max_seconds: 90
+minutes_per_cut: 5
+extra_rules: "prioriza momentos polémicos y títulos directos"
+mentions: "@cuenta1"
+hashtags: "#politica #entrevista"
 publish: true
 caption: "mi clip"
 ```
@@ -178,7 +250,7 @@ Se gobierna con límites globales de Prefect (creados por el entrypoint del work
 | --- | --- | --- |
 | `editor-9x16` | 1 | Render de clips (1 editor, sin GPU) |
 | `whisper` | 1 | Modelo Whisper en memoria |
-| `deepseek` | 2 | Llamadas a `plan-cuts` |
+| `deepseek` | 1 | Llamadas a `plan-cuts` |
 | `downloader` | 2 | Descargas simultáneas |
 | `tiktok-publish` | 1 | Publicaciones en TikTok |
 

@@ -30,6 +30,23 @@ def test_fichero_inexistente(tmp_path):
         config.load_config(str(tmp_path / "no-existe.yml"))
 
 
+def test_claves_de_titulo_y_cortes(tmp_path):
+    f = tmp_path / "nuevas.yml"
+    f.write_text(
+        "minutes_per_cut: 2\n"
+        "extra_rules: prioriza momentos polémicos\n"
+        "mentions: '@cuenta'\n"
+        "hashtags: '#politica'\n",
+        encoding="utf-8",
+    )
+    assert config.load_config(str(f)) == {
+        "minutes_per_cut": 2,
+        "extra_rules": "prioriza momentos polémicos",
+        "mentions": "@cuenta",
+        "hashtags": "#politica",
+    }
+
+
 def test_clave_desconocida(tmp_path):
     f = tmp_path / "c.yml"
     f.write_text("clip_min: 45\n", encoding="utf-8")

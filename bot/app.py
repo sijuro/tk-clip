@@ -27,7 +27,7 @@ from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
 
 import httpx
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, Header, HTTPException
 from pydantic import BaseModel
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, InputFile, Update
 from telegram.ext import (
@@ -55,12 +55,14 @@ CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 STATE_PATH = os.getenv("BOT_STATE_PATH", "/app/state/approvals.json")
 VIDEO_DIR = "/data/videos"
 # Marcador para verificar qué código está cargado (ver /health).
-CODE_VERSION = "e2e-1"
+CODE_VERSION = "e2e-2"
 APPROVAL_MODE = "per_clip_queue"
 TZ = ZoneInfo(os.getenv("TZ", "Europe/Madrid"))
 # Separación entre subidas consecutivas de la cola.
 UPLOAD_INTERVAL_HOURS = float(os.getenv("UPLOAD_INTERVAL_HOURS", "8"))
 PREFECT_API_URL = os.getenv("PREFECT_API_URL", "http://prefect-server:4200/api").rstrip("/")
+CONTROL_URL = os.getenv("CONTROL_URL", "http://control:8005").rstrip("/")
+CONTROL_TOKEN = os.getenv("CONTROL_TOKEN", "change-me")
 
 # Estados de la conversación /nuevo.
 ASK_URL, ASK_DURATION, ASK_CAPTION, CONFIRM = range(4)
@@ -313,6 +315,180 @@ def _schedule_summary(scheduled: list[dict]) -> str:
     return "\n".join(lines)
 
 
+# --- Integración con control (web + bot) ---
+def _parse_iso(value: str) -> datetime:
+    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+
+def _control_clip_keyboard(clip_id: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("✅ Aprobar", callback_data=f"capprove:{clip_id}"),
+                InlineKeyboardButton("❌ Rechazar", callback_data=f"creject:{clip_id}"),
+            ]
+        ]
+    )
+
+
+async def _control_decision(clip_id: str, action: str) -> dict:
+    async with httpx.AsyncClient(timeout=60) as client:
+        response = await client.post(
+            f"{CONTROL_URL}/internal/clips/{clip_id}/decision",
+            json={"action": action, "via": "telegram"},
+            headers={"X-Internal-Token": CONTROL_TOKEN},
+        )
+    if response.status_code >= 400:
+        try:
+            detail = response.json().get("detail") or response.text
+        except Exception:  # noqa: BLE001
+            detail = response.text
+        raise RuntimeError(str(detail))
+    return response.json()
+
+
+def _decision_label(result: dict) -> str:
+    clip = result.get("clip") or {}
+    status = clip.get("status")
+    if status == "scheduled":
+        scheduled = clip.get("scheduled_at")
+        if scheduled:
+            return f"✅ Aprobado · programado para {_fmt(_parse_iso(scheduled))}"
+        return "✅ Aprobado"
+    if status == "rejected":
+        return "❌ Rechazado"
+    if status == "uploaded":
+        return "✅ Ya estaba subido a TikTok"
+    if status == "blocked":
+        return "⏸️ Aplazado por el límite de TikTok"
+    if status == "upload_failed":
+        return "⚠️ Falló la subida"
+    return f"Estado: {status or 'desconocido'}"
+
+
+async def _edit_message_async(message_id: int, text: str) -> None:
+    try:
+        await _ptb_app.bot.edit_message_caption(
+            chat_id=_chat_id(), message_id=message_id, caption=text[:1024]
+        )
+    except Exception:  # noqa: BLE001 - puede ser un mensaje de texto
+        await _ptb_app.bot.edit_message_text(
+            chat_id=_chat_id(), message_id=message_id, text=text[:4096]
+        )
+
+
+async def _send_control_clips_async(req: "SendClipsRequest") -> dict:
+    header = (
+        f"🎬 {req.campaign_name}\n{req.video_title}\n\n"
+        f"{len(req.clips)} clip(s) listos. Aprueba o rechaza cada uno; "
+        "también puedes hacerlo en la web."
+    )
+    await _send_text_async(header[:4096])
+    messages: list[dict] = []
+    for index, clip in enumerate(req.clips, start=1):
+        try:
+            path = safe_video_path(clip.path)
+            size = os.path.getsize(path)
+            if size > MAX_TELEGRAM_VIDEO:
+                await _send_text_async(
+                    f"⚠️ Clip {index} demasiado grande para Telegram "
+                    f"({size / 1024 / 1024:.1f} MB). Revísalo en la web."
+                )
+                continue
+            caption = (clip.caption or f"Clip {index}")[:1024]
+            message_id = await _send_video_async(
+                path,
+                caption,
+                reply_markup=_control_clip_keyboard(clip.clip_id),
+            )
+            messages.append(
+                {"clip_id": clip.clip_id, "message_id": message_id, "index": index}
+            )
+        except HTTPException as exc:
+            await _send_text_async(
+                f"⚠️ No pude enviar el clip {index}: {exc.detail}"
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("Fallo enviando clip %s a Telegram", clip.clip_id)
+            await _send_text_async(f"⚠️ No pude enviar el clip {index}: {exc}")
+
+    if messages:
+        await _send_text_async(
+            "Puedes cambiar la decisión volviendo a pulsar. "
+            "La hora se asigna según las reglas de la campaña."
+        )
+    return {"status": "ok", "messages": messages}
+
+
+async def _send_control_clip_async(req: "SendClipRequest") -> dict:
+    """Manda un único clip, nada más terminar su render."""
+    path = safe_video_path(req.clip.path)
+    size = os.path.getsize(path)
+    if size > MAX_TELEGRAM_VIDEO:
+        raise HTTPException(
+            status_code=413,
+            detail=(
+                f"el clip pesa {size / 1024 / 1024:.1f} MB; "
+                "Telegram admite 50 MB"
+            ),
+        )
+    caption = (req.clip.caption or "Clip")[:1024]
+    message_id = await _send_video_async(
+        path,
+        caption,
+        reply_markup=_control_clip_keyboard(req.clip.clip_id),
+    )
+    return {"status": "ok", "message_id": message_id}
+
+
+async def _on_control_decision(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Botones de los clips enviados por control (web/Prefect)."""
+    query = update.callback_query
+    if query is None:
+        return
+    parts = (query.data or "").split(":", 1)
+    if len(parts) != 2:
+        await query.answer("Acción inválida.", show_alert=True)
+        return
+    raw_action, clip_id = parts
+    if raw_action not in ("capprove", "creject"):
+        await query.answer("Acción desconocida.", show_alert=True)
+        return
+
+    await query.answer("Procesando…")
+    action = "approve" if raw_action == "capprove" else "reject"
+    try:
+        result = await _control_decision(clip_id, action)
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("No se pudo decidir el clip %s", clip_id)
+        if query.message:
+            try:
+                await query.edit_message_text(
+                    f"No pude actualizar el clip en control:\n{exc}"
+                )
+            except Exception:  # noqa: BLE001
+                pass
+        return
+
+    label = _decision_label(result)
+    clip = result.get("clip") or {}
+    base = (clip.get("sign") or "").strip()
+    if not base and query.message:
+        base = (query.message.caption or "Clip").strip()
+    text = f"{base or 'Clip'}\n\n{label}"
+    if query.message:
+        try:
+            await query.edit_message_caption(
+                caption=text[:1024],
+                reply_markup=query.message.reply_markup,
+            )
+        except Exception:  # noqa: BLE001
+            try:
+                await query.edit_message_text(text=text[:4096])
+            except Exception:  # noqa: BLE001
+                pass
+
+
 async def _ask_time() -> None:
     await _ptb_app.bot.send_message(
         chat_id=_chat_id(),
@@ -413,15 +589,11 @@ async def _start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     chat = update.effective_chat
     if chat is None or update.message is None:
         return
-    pending = len(store.list_batches("awaiting_approval"))
-    queued = len(store.scheduled_clips())
     await update.message.reply_text(
         "Bot de tk-clip activo.\n"
-        f"chat_id: {chat.id}\n"
-        f"Tandas pendientes de aprobar: {pending}\n"
-        f"Clips en cola de subida: {queued}\n\n"
-        "Usa /nuevo para lanzar un vídeo o /programar para dar hora a los aprobados.",
-        reply_markup=_new_job_keyboard(),
+        f"chat_id: {chat.id}\n\n"
+        "Crea las campañas y revisa el estado en la web. Aquí recibirás los clips "
+        "para aprobarlos o rechazarlos y un aviso cuando se suban a TikTok."
     )
 
 
@@ -735,12 +907,15 @@ def _run_bot() -> None:
         name="new-job",
         persistent=False,
     )
-    ptb_app.add_handler(conversation)
+    # Las campañas se lanzan solo desde la web. El bot queda para avisos y
+    # aprobación de clips.
     ptb_app.add_handler(CommandHandler("cancelar", _cancelar_cmd))
     ptb_app.add_handler(CommandHandler("start", _start_cmd))
     ptb_app.add_handler(CommandHandler("id", _id_cmd))
-    ptb_app.add_handler(CommandHandler("programar", _programar_cmd))
     ptb_app.add_handler(CallbackQueryHandler(_on_when, pattern=r"^when:"))
+    ptb_app.add_handler(
+        CallbackQueryHandler(_on_control_decision, pattern=r"^c(approve|reject):")
+    )
     ptb_app.add_handler(CallbackQueryHandler(_on_approval, pattern=r"^(approve|reject):"))
     ptb_app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, _on_time_text))
     _ptb_app = ptb_app
@@ -807,6 +982,33 @@ class UploadCompleteRequest(BaseModel):
     detail: str | None = None
 
 
+class TelegramClip(BaseModel):
+    clip_id: str
+    path: str
+    caption: str | None = None
+
+
+class SendClipsRequest(BaseModel):
+    campaign_name: str
+    video_title: str
+    clips: list[TelegramClip]
+
+
+class SendClipRequest(BaseModel):
+    campaign_name: str
+    video_title: str
+    clip: TelegramClip
+
+
+class NotifyRequest(BaseModel):
+    text: str
+
+
+class UpdateClipMessageRequest(BaseModel):
+    message_id: int
+    text: str
+
+
 # --- Endpoints ---
 @app.get("/health")
 def health() -> dict:
@@ -818,6 +1020,7 @@ def health() -> dict:
         "chat_id": CHAT_ID or None,
         "state_path": STATE_PATH,
         "video_dir": VIDEO_DIR,
+        "control_url": CONTROL_URL,
         "upload_interval_hours": UPLOAD_INTERVAL_HOURS,
         "bot": dict(_bot_status),
     }
@@ -854,6 +1057,77 @@ def debug_send_text(req: SendTextRequest) -> dict:
         logger.exception("Fallo enviando texto")
         raise HTTPException(status_code=502, detail=f"Telegram: {exc}") from exc
     return {"status": "ok", "message_id": message_id}
+
+
+def _check_internal(token: str | None) -> None:
+    if not CONTROL_TOKEN or token != CONTROL_TOKEN:
+        raise HTTPException(status_code=401, detail="token interno inválido")
+
+
+@app.post("/telegram/send-clips")
+def telegram_send_clips(
+    req: SendClipsRequest,
+    x_internal_token: str | None = Header(default=None),
+) -> dict:
+    """Control manda los clips renderizados con sus botones de decisión."""
+    _check_internal(x_internal_token)
+    try:
+        return _run_on_bot_loop(_send_control_clips_async(req), timeout=900)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("Fallo enviando clips de control a Telegram")
+        raise HTTPException(status_code=502, detail=f"Telegram: {exc}") from exc
+
+
+@app.post("/telegram/send-clip")
+def telegram_send_clip(
+    req: SendClipRequest,
+    x_internal_token: str | None = Header(default=None),
+) -> dict:
+    """Control manda un clip en cuanto termina de renderizarse."""
+    _check_internal(x_internal_token)
+    try:
+        return _run_on_bot_loop(_send_control_clip_async(req), timeout=300)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except HTTPException:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("Fallo enviando clip de control a Telegram")
+        raise HTTPException(status_code=502, detail=f"Telegram: {exc}") from exc
+
+
+@app.post("/telegram/notify")
+def telegram_notify(
+    req: NotifyRequest,
+    x_internal_token: str | None = Header(default=None),
+) -> dict:
+    """Aviso de texto de control (subida, bloqueo, fallo...)."""
+    _check_internal(x_internal_token)
+    try:
+        message_id = _run_on_bot_loop(_send_text_async(req.text), timeout=60)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=502, detail=f"Telegram: {exc}") from exc
+    return {"status": "ok", "message_id": message_id}
+
+
+@app.post("/telegram/update-clip")
+def telegram_update_clip(
+    req: UpdateClipMessageRequest,
+    x_internal_token: str | None = Header(default=None),
+) -> dict:
+    """Edita el pie de un clip cuando la decisión se toma desde la web."""
+    _check_internal(x_internal_token)
+    try:
+        _run_on_bot_loop(_edit_message_async(req.message_id, req.text), timeout=60)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=502, detail=f"Telegram: {exc}") from exc
+    return {"status": "ok"}
 
 
 @app.get("/batches")

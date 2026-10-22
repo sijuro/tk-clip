@@ -1,0 +1,94 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html {
+    @apply bg-ink-950;
+    color-scheme: dark;
+  }
+
+  body {
+    @apply min-h-dvh bg-ink-950 text-slate-100 antialiased;
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  }
+
+  ::selection {
+    @apply bg-accent-500/40 text-white;
+  }
+
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: #2a3648 transparent;
+  }
+
+  body {
+    background-image:
+      radial-gradient(60rem 40rem at 15% -10%, rgba(124, 58, 237, 0.14), transparent 60%),
+      radial-gradient(50rem 30rem at 100% 0%, rgba(16, 185, 129, 0.06), transparent 55%);
+    background-attachment: fixed;
+  }
+}
+
+@layer components {
+  .card {
+    @apply rounded-2xl border border-white/[0.07] bg-ink-900/80;
+  }
+
+  .card-hover {
+    @apply transition duration-200 hover:border-accent-400/30 hover:bg-ink-850/90;
+  }
+
+  .btn,
+  .btn-primary,
+  .btn-ghost,
+  .btn-danger,
+  .btn-success {
+    @apply inline-flex items-center justify-center gap-2 rounded-xl px-3.5 py-2.5 text-sm font-medium transition focus:outline-none focus-visible:ring-2 focus-visible:ring-accent-400/60 disabled:pointer-events-none disabled:opacity-40;
+  }
+
+  .btn-primary {
+    @apply bg-accent-500 text-white shadow-lg shadow-accent-600/20 hover:bg-accent-400;
+  }
+
+  .btn-ghost {
+    @apply border border-white/10 bg-white/[0.03] text-slate-200 hover:bg-white/[0.07];
+  }
+
+  .btn-danger {
+    @apply border border-rose-500/20 bg-rose-500/10 text-rose-300 hover:bg-rose-500/15;
+  }
+
+  .btn-success {
+    @apply border border-emerald-500/20 bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/15;
+  }
+
+  .input {
+    @apply w-full rounded-xl border border-white/10 bg-ink-950/60 px-3.5 py-2.5 text-sm text-slate-100 placeholder:text-slate-500 focus:border-accent-400/50 focus:outline-none focus:ring-2 focus:ring-accent-400/20;
+  }
+
+  .label {
+    @apply text-xs font-medium uppercase tracking-wider text-slate-400;
+  }
+
+  .pill {
+    @apply inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium;
+  }
+}
+
+@layer utilities {
+  .safe-bottom {
+    /* Solo el área segura del iPhone/Android; el alto del menú ya lo pone su
+       propio padding. Antes se sumaban 4.75rem y el menú quedaba subido. */
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+
+  .no-scrollbar::-webkit-scrollbar {
+    display: none;
+  }
+
+  .no-scrollbar {
+    -ms-overflow-style: none;
+    scrollbar-width: none;
+  }
+}

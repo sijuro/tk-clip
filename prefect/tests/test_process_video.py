@@ -10,37 +10,19 @@ import pytest
 import flows.process_video as pv
 
 
-class _Estado:
-    def __init__(self, value=None, failed=False, error=None):
-        self._value = value
-        self._failed = failed
-        self._error = error
-
-    def is_completed(self):
-        return not self._failed
-
-    def result(self, raise_on_failure=False):
-        if self._failed:
-            if raise_on_failure:
-                raise RuntimeError(self._error or "fallo")
-            return self._error or "fallo"
-        return self._value
-
-
 class _RenderFake:
     def __init__(self, registrados, fallan=()):
         self._registrados = registrados
         self._fallan = set(fallan)
+        self._index = 0
 
-    def map(self, paths, starts, ends, signs, return_state=True):
-        self._registrados.append(("map", list(starts)))
-        estados = []
-        for i, (s, e, sign) in enumerate(zip(starts, ends, signs)):
-            if i in self._fallan:
-                estados.append(_Estado(failed=True, error="renderboom"))
-            else:
-                estados.append(_Estado({"path": f"/clips/{i}.mp4", "start": s, "end": e, "sign": sign}))
-        return estados
+    def __call__(self, path, start, end, sign=None):
+        index = self._index
+        self._index += 1
+        self._registrados.append(("render", start))
+        if index in self._fallan:
+            raise RuntimeError("renderboom")
+        return {"path": f"/clips/{index}.mp4", "start": start, "end": end, "sign": sign}
 
 
 def _instalar(monkeypatch, registrados, *, fallan=(), publi_bloqueado=()):
@@ -55,9 +37,14 @@ def _instalar(monkeypatch, registrados, *, fallan=(), publi_bloqueado=()):
     def transcribe(path, language=None):
         registrados.append(("transcribe", path))
 
-    def plan(path, mn, mx):
-        registrados.append(("plan", path))
-        return {"cuts": [{"start": 0, "end": 40, "sign": "a"}, {"start": 40, "end": 80, "sign": None}]}
+    def plan(path, mn, mx, cpm=None, extra_rules=""):
+        registrados.append(("plan", path, cpm, extra_rules))
+        return {
+            "cuts": [
+                {"start": 0, "end": 40, "sign": "a"},
+                {"start": 40, "end": 80, "sign": "b", "title": "Título custom"},
+            ]
+        }
 
     def publish(path, caption, mode=None):
         registrados.append(("publish", path))
@@ -77,9 +64,9 @@ def test_orden_completo_con_publicacion(monkeypatch, ledger_tmp):
     _instalar(monkeypatch, registrados)
     resultado = pv.process_video.fn(url="http://video", publish=True, caption="cap")
 
-    assert [r[0] for r in registrados] == ["download", "transcribe", "plan", "map", "publish", "publish"]
+    assert [r[0] for r in registrados] == ["download", "transcribe", "plan", "render", "render", "publish", "publish"]
     assert registrados[0] == ("download", "http://video", None, None)  # sin clip_min/max -> defaults
-    assert registrados[3][1] == [0, 40]  # una task de render por corte
+    assert [r[1] for r in registrados if r[0] == "render"] == [0, 40]
     assert len(resultado["clips"]) == 2
     assert resultado["failed"] == 0
     assert resultado["deferred"] == []
@@ -125,12 +112,49 @@ def test_sin_cortes_no_renderiza(monkeypatch, ledger_tmp):
         lambda url, mn=None, mx=None: {"path": "/d/v.mp4", "clip_min_seconds": 30.0, "clip_max_seconds": 60.0},
     )
     monkeypatch.setattr(pv, "transcribe_video", lambda path, language=None: None)
-    monkeypatch.setattr(pv, "plan_cuts", lambda path, mn, mx: {"cuts": []})
+    monkeypatch.setattr(pv, "plan_cuts", lambda path, mn, mx, cpm=None, extra_rules="": {"cuts": []})
     monkeypatch.setattr(pv, "render_clip", _RenderFake(registrados))
 
     resultado = pv.process_video.fn(url="http://video")
     assert resultado["clips"] == []
-    assert "map" not in [r[0] for r in registrados]
+    assert "render" not in [r[0] for r in registrados]
+
+
+def test_minutos_por_corte_reglas_y_titulo(monkeypatch, ledger_tmp):
+    registrados = []
+    _instalar(monkeypatch, registrados)
+    reportes = []
+    monkeypatch.setattr(pv.clients, "report_video_status", lambda *args, **kwargs: {})
+    monkeypatch.setattr(
+        pv,
+        "report_render",
+        lambda video_id, clips, failed, complete=True, source_path=None: reportes.append(
+            (video_id, clips, failed, complete)
+        )
+        or {"status": "ok"},
+    )
+
+    pv.process_video.fn(
+        url="http://video",
+        video_id="video-1",
+        minutes_per_cut=2,
+        extra_rules="usa títulos directos",
+        mentions="@cuenta1 @cuenta2",
+        hashtags="#politica #entrevista",
+    )
+
+    plan = next(item for item in registrados if item[0] == "plan")
+    assert plan[2] == 0.5
+    assert plan[3] == "usa títulos directos"
+
+    clips = [clip for _, reported, _, _ in reportes for clip in reported]
+    assert clips[0]["caption"] == "a @cuenta1 @cuenta2 #politica #entrevista"
+    assert clips[1]["caption"] == (
+        "Título custom @cuenta1 @cuenta2 #politica #entrevista"
+    )
+    # Cada clip se avisa por separado y el último cierre no lleva clips.
+    assert [len(reported) for _, reported, _, _ in reportes] == [1, 1, 0]
+    assert reportes[-1][3] is True
 
 
 def test_config_por_fichero(monkeypatch, ledger_tmp, tmp_path):

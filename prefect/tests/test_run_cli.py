@@ -30,6 +30,29 @@ def test_cli_con_flags_sueltos(monkeypatch):
     assert capturado["config_path"] is None
 
 
+def test_cli_flags_de_cortes_y_titulo(monkeypatch):
+    capturado = {}
+    monkeypatch.setattr(run, "process_video", lambda **kw: capturado.update(kw))
+
+    run.main(
+        [
+            "--minutes-per-cut",
+            "2",
+            "--extra-rules",
+            "prioriza momentos polémicos",
+            "--mentions",
+            "@cuenta",
+            "--hashtags",
+            "#politica",
+        ]
+    )
+
+    assert capturado["minutes_per_cut"] == 2.0
+    assert capturado["extra_rules"] == "prioriza momentos polémicos"
+    assert capturado["mentions"] == "@cuenta"
+    assert capturado["hashtags"] == "#politica"
+
+
 def test_cli_flag_config_equivale_al_posicional(monkeypatch):
     capturado = {}
     monkeypatch.setattr(run, "process_video", lambda **kw: capturado.update(kw))

@@ -40,6 +40,19 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--clip-max", type=float, dest="clip_max_seconds", help="Duración máxima de cada corte."
     )
+    parser.add_argument(
+        "--minutes-per-cut",
+        type=float,
+        dest="minutes_per_cut",
+        help="Minutos de vídeo por corte (5 = 1 corte cada 5 minutos).",
+    )
+    parser.add_argument(
+        "--extra-rules",
+        dest="extra_rules",
+        help="Reglas adicionales para DeepSeek.",
+    )
+    parser.add_argument("--mentions", help="Menciones para el título de TikTok.")
+    parser.add_argument("--hashtags", help="Hashtags para el título de TikTok.")
     parser.add_argument("--mode", choices=["inbox", "direct"], help="Modo de publicación en TikTok.")
     publicar = parser.add_mutually_exclusive_group()
     publicar.add_argument(
@@ -76,6 +89,10 @@ def main(argv: list[str] | None = None) -> dict:
         language=args.language,
         clip_min_seconds=args.clip_min_seconds,
         clip_max_seconds=args.clip_max_seconds,
+        minutes_per_cut=args.minutes_per_cut,
+        extra_rules=args.extra_rules,
+        mentions=args.mentions,
+        hashtags=args.hashtags,
         mode=args.mode,
         config_path=args.config_flag or args.config_path,
     )

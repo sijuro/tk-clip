@@ -76,7 +76,7 @@ def test_transcribe_payload_minimo(urls):
 
 @respx.mock
 def test_plan_cuts_valida_modelo(urls):
-    respx.post("http://transcriber:8003/plan-cuts").mock(
+    route = respx.post("http://transcriber:8003/plan-cuts").mock(
         return_value=httpx.Response(
             200,
             json={
@@ -89,8 +89,21 @@ def test_plan_cuts_valida_modelo(urls):
             },
         )
     )
-    out = clients.plan_cuts("/data/videos/abc.mp4", 30.0, 60.0)
+    out = clients.plan_cuts(
+        "/data/videos/abc.mp4",
+        30.0,
+        60.0,
+        0.5,
+        "prioriza momentos polémicos",
+    )
     assert out["cuts"][0]["sign"] == "hola"
+    assert json.loads(route.calls.last.request.content) == {
+        "path": "/data/videos/abc.mp4",
+        "clip_min_seconds": 30.0,
+        "clip_max_seconds": 60.0,
+        "clips_per_minute": 0.5,
+        "extra_rules": "prioriza momentos polémicos",
+    }
 
 
 @respx.mock
@@ -112,5 +125,6 @@ def test_upload_incluye_mode_si_se_pasa(urls):
     assert json.loads(route.calls.last.request.content) == {
         "clip_path": "/data/videos/clips/x/1.mp4",
         "caption": "cap",
+        "title": "cap",
         "mode": "inbox",
     }

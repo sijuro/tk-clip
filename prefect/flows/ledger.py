@@ -88,12 +88,23 @@ def inbox_drafts_last_24h(now: float | None = None) -> int:
 
 
 # --- Publicaciones pendientes (ventana de TikTok llena) ---
-def add_pending(clip_path: str, caption: str = "", mode: str | None = None) -> None:
+def add_pending(
+    clip_path: str,
+    caption: str = "",
+    mode: str | None = None,
+    clip_id: str | None = None,
+) -> None:
     with _locked():
         data = _load()
         if not any(item.get("clip_path") == clip_path for item in data["pending"]):
             data["pending"].append(
-                {"clip_path": clip_path, "caption": caption, "mode": mode, "at": time.time()}
+                {
+                    "clip_path": clip_path,
+                    "caption": caption,
+                    "mode": mode,
+                    "clip_id": clip_id,
+                    "at": time.time(),
+                }
             )
         _save(data)
 

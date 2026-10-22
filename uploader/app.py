@@ -86,7 +86,10 @@ _publish_lock = threading.Lock()
 # --- Modelos de petición ---
 class UploadRequest(BaseModel):
     clip_path: str
+    # `caption` es el título que se envía a TikTok. Se mantiene el nombre por
+    # compatibilidad con los flow runs ya programados; `title` es un alias nuevo.
     caption: str = ""
+    title: str | None = None
     mode: str | None = None  # "inbox" (borrador) o "direct"; si no, el default
     privacy_level: str | None = None
     disable_comment: bool | None = None
@@ -473,12 +476,24 @@ def publish_clip(req: UploadRequest) -> dict:
     if mode not in ("inbox", "direct"):
         raise HTTPException(status_code=400, detail="'mode' debe ser 'inbox' o 'direct'.")
 
+    # `title` es el nombre nuevo; `caption` se mantiene para flow runs antiguos.
+    title = (req.title or req.caption or "").strip()[:2200]
+
     path = safe_video_path(req.clip_path)
     size = os.path.getsize(path)
     if size <= 0:
         raise HTTPException(status_code=400, detail="El clip está vacío.")
 
     logger.info("Iniciando subida a TikTok (%s): %s (%d MB)", mode, path, size // MB)
+    if title:
+        if mode == "inbox":
+            logger.info(
+                "Título para TikTok: %r (el modo inbox no admite título vía API; "
+                "se muestra en la web/Telegram para copiarlo).",
+                title,
+            )
+        else:
+            logger.info("Título para TikTok: %r", title)
 
     # Serializa las publicaciones para no superar el límite de la API (6/min).
     with _publish_lock:
@@ -504,7 +519,7 @@ def publish_clip(req: UploadRequest) -> dict:
             # Publicación directa: el título y la privacidad se envían aquí.
             body = {
                 "post_info": {
-                    "title": (req.caption or "").strip()[:2200],
+                    "title": title,
                     "privacy_level": privacy,
                     "disable_comment": req.disable_comment if req.disable_comment is not None else DEFAULT_DISABLE_COMMENT,
                     "disable_duet": req.disable_duet if req.disable_duet is not None else DEFAULT_DISABLE_DUET,
@@ -552,7 +567,8 @@ def publish_clip(req: UploadRequest) -> dict:
         "timed_out": bool(result.get("timed_out")),
         "post_ids": result.get("publicaly_available_post_id") or [],
         "privacy_level": privacy,
-        "caption": (req.caption or "").strip()[:2200],
+        "caption": title,
+        "title": title,
         "path": path,
         "bytes_uploaded": uploaded,
         "chunks": total_chunks,

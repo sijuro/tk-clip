@@ -1,9 +1,14 @@
 """Flow principal: URL de vídeo -> transcripción -> cortes -> clips -> (publicación).
 
-La configuración de cada ejecución (`clip_min`/`clip_max`, `publish`, `caption`,
-`mode`...) se puede pasar como parámetros sueltos o en un fichero YAML/JSON vía
-`config_path`. Así dos ejecuciones en paralelo pueden usar valores distintos (las
-variables de entorno del worker son globales y no lo permiten).
+La configuración de cada ejecución (`clip_min`/`clip_max`, `minutes_per_cut`,
+`extra_rules`, `mentions`, `hashtags`, `publish`, `caption`, `mode`...) se puede
+pasar como parámetros sueltos o en un fichero YAML/JSON vía `config_path`. Así dos
+ejecuciones en paralelo pueden usar valores distintos (las variables de entorno
+del worker son globales y no lo permiten).
+
+Cuando la ejecución viene de la web (`campaign_id` + `video_id`), el flow reporta
+cada etapa y los clips a `control`. Si no, mantiene el modo legacy que avisa al
+bot de Telegram directamente.
 
 Los clips que fallan al renderizar se registran para reconciliarlos con el
 deployment `retry-failed`; los que no se pueden publicar por la ventana de
@@ -12,7 +17,7 @@ TikTok se dejan pendientes para `publish-pending`.
 
 from prefect import flow
 
-from flows import config, ledger
+from flows import clients, config, ledger
 from flows.tasks import (
     PublishBlocked,
     download_video,
@@ -20,15 +25,20 @@ from flows.tasks import (
     plan_cuts,
     publish_clip,
     render_clip,
+    report_render,
     transcribe_video,
 )
+from flows.titles import title_for_cut
 
 
-def _error_text(state) -> str:
+def _report_status(video_id: str | None, status: str, **fields) -> None:
+    """Aviso de progreso best-effort: no debe tumbar el render."""
+    if not video_id:
+        return
     try:
-        return str(state.result(raise_on_failure=False))
-    except Exception:
-        return "fallo desconocido"
+        clients.report_video_status(video_id, status, **fields)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[process-video] No se pudo reportar '{status}' a control: {exc}")
 
 
 @flow(name="process-video", log_prints=True)
@@ -40,24 +50,32 @@ def process_video(
     language: str | None = None,
     clip_min_seconds: float | None = None,
     clip_max_seconds: float | None = None,
+    minutes_per_cut: float | None = None,
+    clips_per_minute: float | None = None,
+    extra_rules: str | None = None,
+    mentions: str | None = None,
+    hashtags: str | None = None,
     mode: str | None = None,
     config_path: str | None = None,
+    campaign_id: str | None = None,
+    video_id: str | None = None,
 ) -> dict:
     """Procesa un vídeo de principio a fin.
 
     Args:
         url: URL del vídeo (YouTube, TikTok, etc.). Obligatoria (aquí o en el fichero).
         publish: si es True, publica cada clip renderizado en TikTok.
-        send_to_telegram: si es True, NO publica y manda los clips al bot de
-            Telegram para que los apruebes (luego se programará la subida).
-            Es incompatible con `publish`.
+        send_to_telegram: modo legacy; si es True, manda los clips al bot.
         caption: título/descripción a usar al publicar.
         language: idioma forzado para Whisper (opcional, autodetectado si es None).
-        clip_min_seconds / clip_max_seconds: duración mínima/máxima de cada corte;
-            si se omiten, el downloader usa sus valores por defecto.
+        clip_min_seconds / clip_max_seconds: duración mínima/máxima de cada corte.
+        minutes_per_cut: minutos de vídeo por corte (5 = 1 corte cada 5 min).
+        clips_per_minute: equivalente antiguo; solo si no se pasa minutes_per_cut.
+        extra_rules: instrucciones adicionales para DeepSeek.
+        mentions / hashtags: sufijo del título de TikTok de cada clip.
         mode: `inbox` (borrador) o `direct`, solo al publicar.
-        config_path: fichero YAML/JSON con estos mismos ajustes (ruta absoluta o
-            relativa a CONFIG_DIR). Los parámetros explícitos tienen prioridad.
+        config_path: fichero YAML/JSON con estos mismos ajustes.
+        campaign_id / video_id: identificadores de control para reportar estado.
     """
     cfg = config.resolve(
         {
@@ -68,6 +86,11 @@ def process_video(
             "language": language,
             "clip_min_seconds": clip_min_seconds,
             "clip_max_seconds": clip_max_seconds,
+            "minutes_per_cut": minutes_per_cut,
+            "clips_per_minute": clips_per_minute,
+            "extra_rules": extra_rules,
+            "mentions": mentions,
+            "hashtags": hashtags,
             "mode": mode,
         },
         config_path,
@@ -84,81 +107,141 @@ def process_video(
     language = cfg.get("language")
     clip_min_seconds = cfg.get("clip_min_seconds")
     clip_max_seconds = cfg.get("clip_max_seconds")
+    minutes_per_cut = cfg.get("minutes_per_cut")
+    if minutes_per_cut is not None:
+        try:
+            minutes_per_cut = float(minutes_per_cut)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("'minutes_per_cut' debe ser un número") from exc
+        if minutes_per_cut <= 0:
+            raise ValueError("'minutes_per_cut' debe ser mayor que cero")
+        clips_per_minute = 1.0 / minutes_per_cut
+    else:
+        # Compatibilidad con ejecuciones antiguas que pasaban clips_per_minute.
+        clips_per_minute = cfg.get("clips_per_minute")
+    extra_rules = str(cfg.get("extra_rules") or "")
+    mentions = str(cfg.get("mentions") or "")
+    hashtags = str(cfg.get("hashtags") or "")
     mode = cfg.get("mode")
     if publish and send_to_telegram:
         raise ValueError("'publish' y 'send_to_telegram' no pueden ser True a la vez.")
     print(f"[process-video] configuración efectiva: {cfg}")
 
-    video = download_video(url, clip_min_seconds, clip_max_seconds)
-    path = video["path"]
+    try:
+        _report_status(video_id, "downloading")
+        video = download_video(url, clip_min_seconds, clip_max_seconds)
+        path = video["path"]
 
-    transcribe_video(path, language)
-    planned = plan_cuts(path, video["clip_min_seconds"], video["clip_max_seconds"])
-    cuts = planned["cuts"]
-    print(f"[process-video] {len(cuts)} corte(s) planificado(s) para {path}")
+        _report_status(video_id, "transcribing")
+        transcribe_video(path, language)
 
-    if not cuts:
+        _report_status(video_id, "planning")
+        planned = plan_cuts(
+            path,
+            video["clip_min_seconds"],
+            video["clip_max_seconds"],
+            clips_per_minute,
+            extra_rules,
+        )
+        cuts = planned["cuts"]
+        print(f"[process-video] {len(cuts)} corte(s) planificado(s) para {path}")
+
+        if not cuts:
+            if video_id:
+                report_render(video_id, [], [], complete=True, source_path=path)
+            return {
+                "url": url,
+                "video": video,
+                "cuts": [],
+                "clips": [],
+                "failed": 0,
+                "published": [],
+                "deferred": [],
+            }
+
+        _report_status(video_id, "rendering")
+        # Renderizamos de uno en uno: el límite `editor-9x16=1` ya serializa el
+        # trabajo y así podemos avisar a control (y a Telegram) en cuanto termina
+        # cada clip, sin esperar a que acaben todos.
+        clips = []
+        failed = 0
+        failed_reports: list[dict] = []
+        for cut in cuts:
+            try:
+                clip = render_clip(
+                    path,
+                    cut["start"],
+                    cut["end"],
+                    cut.get("sign"),
+                )
+            except Exception as exc:  # noqa: BLE001 - un clip no tumba el resto
+                failed += 1
+                error = str(exc)[:4000] or "fallo de render"
+                failed_report = {
+                    "start": cut["start"],
+                    "end": cut["end"],
+                    "duration": cut["end"] - cut["start"],
+                    "sign": cut.get("sign"),
+                    "error": error,
+                }
+                failed_reports.append(failed_report)
+                ledger.add_failed_render(
+                    path, cut["start"], cut["end"], cut.get("sign"), error
+                )
+                print(
+                    f"[process-video] Clip {cut['start']}-{cut['end']} falló: {error}"
+                )
+                if video_id:
+                    report_render(video_id, [], [failed_report], complete=False)
+                continue
+
+            # El título se compone fuera de DeepSeek: cuerpo (title/sign) +
+            # menciones y hashtags de la campaña.
+            clip["caption"] = title_for_cut(cut, mentions, hashtags, extra_rules)
+            clips.append(clip)
+
+            if video_id:
+                # Aviso incremental: control guarda y manda este clip a Telegram
+                # ya mismo, aunque queden cortes por renderizar.
+                report_render(video_id, [clip], [], complete=False)
+            elif send_to_telegram:
+                notify_render([clip], source=path, caption=caption)
+
+        if video_id:
+            # Cierra el vídeo en control (estado `rendered`/`failed`, limpieza y
+            # posible arranque del siguiente de la cola).
+            report_render(video_id, [], [], complete=True, source_path=path)
+        elif send_to_telegram:
+            print(
+                f"[process-video] {len(clips)} clip(s) enviados a Telegram para "
+                "aprobación."
+            )
+
+        published = []
+        deferred = []
+        if publish:
+            for clip in clips:
+                clip_title = clip.get("caption") or caption
+                try:
+                    published.append(publish_clip(clip["path"], clip_title, mode))
+                except PublishBlocked as exc:
+                    ledger.add_pending(clip["path"], clip_title, mode)
+                    deferred.append(clip["path"])
+                    print(f"[process-video] {clip['path']} pendiente de publicar: {exc}")
+
+        print(
+            f"[process-video] {len(clips)} clip(s) OK, {failed} fallido(s), "
+            f"{len(deferred)} pendiente(s) de publicar."
+        )
         return {
             "url": url,
             "video": video,
-            "cuts": [],
-            "clips": [],
-            "failed": 0,
-            "published": [],
-            "deferred": [],
+            "cuts": cuts,
+            "clips": clips,
+            "failed": failed,
+            "published": published,
+            "deferred": deferred,
         }
-
-    # `.map` lanza una task por corte. Aunque sean N, el gcl `editor-9x16=1`
-    # hace que se rendericen de una en una (1 réplica de editor, sin GPU).
-    states = render_clip.map(
-        [path] * len(cuts),
-        [c["start"] for c in cuts],
-        [c["end"] for c in cuts],
-        [c.get("sign") for c in cuts],
-        return_state=True,
-    )
-
-    clips = []
-    failed = 0
-    for state, cut in zip(states, cuts):
-        if state.is_completed():
-            clips.append(state.result())
-        else:
-            failed += 1
-            error = _error_text(state)
-            ledger.add_failed_render(path, cut["start"], cut["end"], cut.get("sign"), error)
-            print(f"[process-video] Clip {cut['start']}-{cut['end']} falló: {error}")
-
-    published = []
-    deferred = []
-    if send_to_telegram:
-        if clips:
-            notified = notify_render(clips, source=path, caption=caption)
-            print(
-                f"[process-video] {len(clips)} clip(s) enviados a Telegram para "
-                f"aprobación (batch_id={notified.get('batch_id')})."
-            )
-        else:
-            print("[process-video] Nada que enviar a Telegram: no se renderizó ningún clip.")
-    elif publish:
-        for clip in clips:
-            try:
-                published.append(publish_clip(clip["path"], caption, mode))
-            except PublishBlocked as exc:
-                ledger.add_pending(clip["path"], caption, mode)
-                deferred.append(clip["path"])
-                print(f"[process-video] {clip['path']} pendiente de publicar: {exc}")
-
-    print(
-        f"[process-video] {len(clips)} clip(s) OK, {failed} fallido(s), "
-        f"{len(deferred)} pendiente(s) de publicar."
-    )
-    return {
-        "url": url,
-        "video": video,
-        "cuts": cuts,
-        "clips": clips,
-        "failed": failed,
-        "published": published,
-        "deferred": deferred,
-    }
+    except Exception as exc:  # noqa: BLE001
+        _report_status(video_id, "failed", error=str(exc)[:4000])
+        raise
